@@ -1,7 +1,7 @@
 use super::Error;
 
 use crate::shared::{Action, ActionContext, ActionInstance, ActionState, Context, config_dir};
-use crate::store::profiles::{LocksMut, acquire_locks, acquire_locks_mut, get_instance_mut, get_slot, get_slot_mut, save_profile_now};
+use crate::store::profiles::{LocksMut, acquire_locks, acquire_locks_mut, get_instance_mut, get_slot, get_slot_mut, mark_profile_stale, save_profile_now};
 use tokio::fs::remove_dir_all;
 pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, context: Context) -> Result<Option<ActionInstance>, Error> {
 	if !action.controllers.contains(&context.controller) {
@@ -301,5 +301,53 @@ struct KeyMovedEvent {
 
 pub async fn key_moved(_app: &dyn crate::UiSink, context: Context, pressed: bool) -> Result<(), anyhow::Error> {
 	crate::ui().emit("key_moved", serde_json::to_value(&KeyMovedEvent { context, pressed }).unwrap_or(serde_json::Value::Null));
+	Ok(())
+}
+
+/// 把动作设置写回 profile，并通知插件。
+///
+/// GUI（原生 Property Inspector）改完表单后调这个。等价于插件自己发
+/// `setSettings`，但发起方是宿主而不是插件，所以 `to_property_inspector`
+/// 恒为 `false`（我们不用 HTML PI）。
+pub async fn set_instance_settings(context: ActionContext, settings: serde_json::Value) -> Result<(), Error> {
+	let mut locks = acquire_locks_mut().await;
+
+	if let Some(instance) = get_instance_mut(&context, &mut locks).await? {
+		instance.settings = settings;
+		let clone = instance.clone();
+		mark_profile_stale(&context.device, &mut locks).await?;
+		drop(locks);
+		// 让插件立刻按新设置重绘
+		let _ = crate::events::outbound::settings::did_receive_settings(&clone, false).await;
+		return Ok(());
+	}
+
+	Err(Error::new(format!("action instance {context} not found")))
+}
+
+/// 改动作实例的标题/图片覆盖等状态字段，并立即推到设备。
+pub async fn set_instance_state_override(context: ActionContext, image_override: Option<String>, background_colour: Option<String>) -> Result<(), Error> {
+	let mut locks = acquire_locks_mut().await;
+
+	let Some(instance) = get_instance_mut(&context, &mut locks).await? else {
+		return Err(Error::new(format!("action instance {context} not found")));
+	};
+
+	let index = instance.current_state as usize;
+	if let Some(state) = instance.states.get_mut(index) {
+		if let Some(image) = image_override {
+			state.image_override = if image.is_empty() { None } else { Some(image) };
+		}
+		if let Some(colour) = background_colour {
+			state.background_colour = colour;
+		}
+	}
+	let clone = instance.clone();
+
+	mark_profile_stale(&context.device, &mut locks).await?;
+	drop(locks);
+
+	let _ = crate::events::outbound::states::title_parameters_did_change(&clone, index as u16).await;
+	let _ = update_image(Context::from(&context), None).await;
 	Ok(())
 }

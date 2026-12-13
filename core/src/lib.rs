@@ -22,11 +22,13 @@
 //! - **空闲不烧 CPU**：所有轮询都有节流，无设备时直接返回。
 
 pub mod application_watcher;
+pub mod builtin_actions;
 pub mod built_info;
 pub mod device;
 pub mod device_sleep;
 pub mod encoder_layouts;
 pub mod events;
+pub mod migrate;
 pub mod plugin;
 pub mod power_events;
 pub mod shared;

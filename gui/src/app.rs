@@ -1,0 +1,1302 @@
+//! LeanDeck 原生界面（egui）。
+//!
+//! ## 布局
+//!
+//! ```text
+//! ┌────────────┬──────────────────────────────┬──────────────┐
+//! │ 侧栏       │ 主区                          │ 动作设置     │
+//! │ 设备列表   │ 设备网格 / 插件 / 设置        │ (schema 表单)│
+//! │ Profile    │                               │              │
+//! └────────────┴──────────────────────────────┴──────────────┘
+//! ```
+//!
+//! ## 内存设计
+//!
+//! - **纹理有上限**：最多缓存 512 张，超了按插入顺序淘汰。
+//! - **空闲不重绘**：只有 core 发事件才 `request_repaint`；设备页开着的
+//!   时候才做 1 秒一次的轻量快照刷新。
+//! - **不做图像预处理**：直接从 `ActionState.image` 解码，不建中间缓存。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui;
+use leandeck_core::shared::{ActionInstance, DeviceInfo, Profile};
+use leandeck_core::store::Settings;
+
+use crate::editor::{ActionEditor, EditorOutcome};
+use crate::sink::UiEvent;
+
+const TEXTURE_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Devices,
+    Actions,
+    Plugins,
+    Settings,
+}
+
+pub struct LeanDeckApp {
+    rx: Receiver<UiEvent>,
+    visible: Arc<AtomicBool>,
+    config: PathBuf,
+    logs: PathBuf,
+
+    tab: Tab,
+    devices: Vec<DeviceInfo>,
+    selected_device: Option<String>,
+    profiles: Vec<String>,
+    profile: Option<Profile>,
+    selected_slot: Option<usize>,
+
+    categories: Vec<(String, leandeck_core::shared::Category)>,
+    action_filter: String,
+
+    plugins: Vec<leandeck_core::events::frontend::plugins::PluginInfo>,
+    settings: Settings,
+
+    editor: Option<ActionEditor>,
+
+    status: String,
+    status_is_error: bool,
+
+    textures: HashMap<String, egui::TextureHandle>,
+    texture_order: Vec<String>,
+
+    new_profile_name: String,
+    rename_buffer: String,
+    confirm_delete: Option<String>,
+}
+
+impl LeanDeckApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        rx: Receiver<UiEvent>,
+        visible: Arc<AtomicBool>,
+        ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        config: PathBuf,
+        logs: PathBuf,
+    ) -> Self {
+        install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        if let Ok(mut slot) = ctx_slot.lock() {
+            *slot = Some(cc.egui_ctx.clone());
+        }
+
+        let mut app = Self {
+            rx,
+            visible,
+            config,
+            logs,
+            tab: Tab::Devices,
+            devices: Vec::new(),
+            selected_device: None,
+            profiles: Vec::new(),
+            profile: None,
+            selected_slot: None,
+            categories: Vec::new(),
+            action_filter: String::new(),
+            plugins: Vec::new(),
+            settings: Settings::default(),
+            editor: None,
+            status: String::new(),
+            status_is_error: false,
+            textures: HashMap::new(),
+            texture_order: Vec::new(),
+            new_profile_name: String::new(),
+            rename_buffer: String::new(),
+            confirm_delete: None,
+        };
+        app.reload_all();
+        app
+    }
+
+    fn note(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_is_error = false;
+    }
+
+    fn error(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_is_error = true;
+    }
+
+    // ─────────────────────────── 数据加载 ───────────────────────────
+
+    fn reload_all(&mut self) {
+        let rt = crate::rt().clone();
+        self.devices = rt.block_on(async {
+            leandeck_core::events::frontend::get_devices()
+                .await
+                .iter()
+                .map(|d| d.value().clone())
+                .collect::<Vec<_>>()
+        });
+        self.devices.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if self.selected_device.is_none() {
+            self.selected_device = self.devices.first().map(|d| d.id.clone());
+        }
+
+        self.categories = rt.block_on(async {
+            let mut v = leandeck_core::events::frontend::get_categories()
+                .await
+                .into_iter()
+                .collect::<Vec<_>>();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        });
+
+        self.plugins = rt
+            .block_on(async {
+                leandeck_core::events::frontend::plugins::list_plugins(leandeck_core::ui_sink::ui())
+                    .await
+            })
+            .unwrap_or_default();
+        self.plugins.sort_by(|a, b| a.name.cmp(&b.name));
+
+        self.settings = rt.block_on(async { leandeck_core::events::frontend::settings::get_settings().await });
+
+        self.reload_profiles();
+    }
+
+    fn reload_profiles(&mut self) {
+        let Some(device) = self.selected_device.clone() else {
+            self.profiles.clear();
+            self.profile = None;
+            return;
+        };
+        self.profiles = leandeck_core::events::frontend::profiles::get_profiles(&device)
+            .map(|mut v| {
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        self.reload_profile();
+    }
+
+    fn reload_profile(&mut self) {
+        let Some(device) = self.selected_device.clone() else {
+            self.profile = None;
+            return;
+        };
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::profiles::get_selected_profile(device).await
+        }) {
+            Ok(p) => {
+                if !self.profiles.contains(&p.id) {
+                    self.profiles.push(p.id.clone());
+                    self.profiles.sort();
+                }
+                self.profile = Some(p);
+            }
+            Err(e) => {
+                self.profile = None;
+                self.error(format!("读取 profile 失败: {}", e.description));
+            }
+        }
+    }
+
+    /// 轻量刷新：只重读 profile 内容（内存克隆，无 I/O）。
+    fn refresh_profile_snapshot(&mut self) {
+        let Some(device) = self.selected_device.clone() else {
+            return;
+        };
+        let rt = crate::rt().clone();
+        if let Ok(p) = rt.block_on(async {
+            leandeck_core::events::frontend::profiles::get_selected_profile(device).await
+        }) {
+            self.profile = Some(p);
+        }
+    }
+
+    fn drain_events(&mut self) {
+        let mut dirty = false;
+        let mut reload_profiles = false;
+
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev.name.as_str() {
+                "devices" => {
+                    dirty = true;
+                    reload_profiles = true;
+                }
+                "switch_profile" | "profiles" | "rerender_images" | "plugin_reloaded" => {
+                    dirty = true;
+                    reload_profiles = true;
+                }
+                "show_alert" => {
+                    self.status = "插件请求了一个警告".to_owned();
+                    self.status_is_error = true;
+                }
+                "show_ok" => {
+                    self.note("插件确认了一个操作");
+                }
+                "device_brightness" => {
+                    dirty = true;
+                }
+                "key_moved" => {
+                    // 按键时只刷新快照，不重建列表
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        if reload_profiles {
+            self.reload_profiles();
+        } else if dirty {
+            self.refresh_profile_snapshot();
+        }
+    }
+
+    // ─────────────────────────── 纹理 ───────────────────────────
+
+    /// 从 data URI 或文件路径取纹理，带 LRU 上限。
+    fn texture(&mut self, ctx: &egui::Context, source: &str) -> Option<egui::TextureHandle> {
+        if source.is_empty() {
+            return None;
+        }
+        if let Some(t) = self.textures.get(source) {
+            return Some(t.clone());
+        }
+
+        let img = decode_source(source)?;
+        let handle = ctx.load_texture(
+            format!("tex{}", self.texture_order.len()),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+
+        self.textures.insert(source.to_owned(), handle.clone());
+        self.texture_order.push(source.to_owned());
+
+        while self.texture_order.len() > TEXTURE_LIMIT {
+            let victim = self.texture_order.remove(0);
+            self.textures.remove(&victim);
+        }
+
+        Some(handle)
+    }
+
+    // ─────────────────────────── 绘制 ───────────────────────────
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.heading("LeanDeck");
+        ui.label(egui::RichText::new("原生 Rust · 无 webview").small().weak());
+        ui.add_space(8.0);
+        ui.separator();
+
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("设备").small().strong());
+        if self.devices.is_empty() {
+            ui.label(egui::RichText::new("未检测到设备").small().weak());
+        } else {
+            let devices: Vec<(String, String, u8, u8)> = self
+                .devices
+                .iter()
+                .map(|d| (d.id.clone(), d.name.clone(), d.rows, d.columns))
+                .collect();
+            let mut picked = None;
+            for (id, name, rows, cols) in devices {
+                let selected = self.selected_device.as_deref() == Some(id.as_str());
+                let label = format!("{name}  ({cols}×{rows})");
+                if ui.selectable_label(selected, label).clicked() {
+                    picked = Some(id);
+                }
+            }
+            if let Some(id) = picked {
+                self.selected_device = Some(id);
+                self.selected_slot = None;
+                self.editor = None;
+                self.reload_profiles();
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Profile").small().strong());
+
+        if self.profiles.is_empty() {
+            ui.label(egui::RichText::new("无").small().weak());
+        } else {
+            let current = self.profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+            let profiles = self.profiles.clone();
+            let mut picked = None;
+            egui::ScrollArea::vertical()
+                .id_salt("profile_list")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for p in &profiles {
+                        if ui.selectable_label(*p == current, p).clicked() {
+                            picked = Some(p.clone());
+                        }
+                    }
+                });
+            if let Some(p) = picked {
+                if let Some(device) = self.selected_device.clone() {
+                    let rt = crate::rt().clone();
+                    match rt.block_on(async {
+                        leandeck_core::events::frontend::profiles::set_selected_profile(device, p.clone())
+                            .await
+                    }) {
+                        Ok(()) => {
+                            self.selected_slot = None;
+                            self.editor = None;
+                            self.rename_buffer.clear();
+                            self.reload_profile();
+                            self.note(format!("已切换到 {p}"));
+                        }
+                        Err(e) => self.error(format!("切换失败: {}", e.description)),
+                    }
+                }
+            }
+
+            // 当前 profile 的改名 / 删除
+            if !current.is_empty() {
+                ui.horizontal(|ui| {
+                    if self.rename_buffer.is_empty() {
+                        self.rename_buffer = current.clone();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rename_buffer)
+                            .desired_width(96.0)
+                            .hint_text("新名字"),
+                    );
+                    let target = self.rename_buffer.trim().to_owned();
+                    let can_rename = !target.is_empty() && target != current;
+                    if ui
+                        .add_enabled(can_rename, egui::Button::new("改名").small())
+                        .clicked()
+                    {
+                        if let Some(device) = self.selected_device.clone() {
+                            let rt = crate::rt().clone();
+                            match rt.block_on(async {
+                                leandeck_core::events::frontend::profiles::rename_profile(
+                                    device,
+                                    current.clone(),
+                                    target.clone(),
+                                    true,
+                                )
+                                .await
+                            }) {
+                                Ok(()) => {
+                                    self.rename_buffer.clear();
+                                    self.reload_profiles();
+                                    self.note(format!("已改名为 {target}"));
+                                }
+                                Err(e) => self.error(format!("改名失败: {}", e.description)),
+                            }
+                        }
+                    }
+
+                    // 两步确认，避免误删
+                    if self.confirm_delete.as_deref() == Some(current.as_str()) {
+                        if ui
+                            .add(egui::Button::new("确认删除").small())
+                            .clicked()
+                        {
+                            if let Some(device) = self.selected_device.clone() {
+                                let rt = crate::rt().clone();
+                                rt.block_on(async {
+                                    leandeck_core::events::frontend::profiles::delete_profile(
+                                        device,
+                                        current.clone(),
+                                    )
+                                    .await
+                                });
+                                self.confirm_delete = None;
+                                self.rename_buffer.clear();
+                                self.reload_profiles();
+                                self.note(format!("已删除 {current}"));
+                            }
+                        }
+                        if ui.small_button("取消").clicked() {
+                            self.confirm_delete = None;
+                        }
+                    } else if ui.small_button("删除").clicked() {
+                        self.confirm_delete = Some(current.clone());
+                    }
+                });
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_profile_name)
+                    .hint_text("新 profile")
+                    .desired_width(96.0),
+            );
+            if ui.small_button("+").clicked() && !self.new_profile_name.trim().is_empty() {
+                let name = self.new_profile_name.trim().to_owned();
+                if let Some(device) = self.selected_device.clone() {
+                    let rt = crate::rt().clone();
+                    match rt.block_on(async {
+                        leandeck_core::events::frontend::profiles::create_profile(device, name.clone(), None)
+                            .await
+                    }) {
+                        Ok(()) => {
+                            self.new_profile_name.clear();
+                            self.reload_profiles();
+                            self.note(format!("已创建 {name}"));
+                        }
+                        Err(e) => self.error(format!("创建失败: {}", e.description)),
+                    }
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.selectable_value(&mut self.tab, Tab::Devices, "  设备与按键");
+        ui.selectable_value(&mut self.tab, Tab::Actions, "  动作库");
+        ui.selectable_value(&mut self.tab, Tab::Plugins, "  插件");
+        ui.selectable_value(&mut self.tab, Tab::Settings, "  设置");
+
+        // 状态贴底
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(6.0);
+            if !self.status.is_empty() {
+                let color = if self.status_is_error {
+                    egui::Color32::from_rgb(230, 120, 110)
+                } else {
+                    egui::Color32::from_rgb(140, 190, 140)
+                };
+                ui.label(egui::RichText::new(&self.status).small().color(color));
+            }
+            if ui.small_button("刷新").clicked() {
+                self.reload_all();
+                self.note("已刷新");
+            }
+        });
+    }
+
+    fn devices_page(&mut self, ui: &mut egui::Ui) {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == self.selected_device.as_ref())
+            .cloned()
+        else {
+            ui.centered_and_justified(|ui| {
+                ui.label("没有检测到 Stream Deck 设备。插上后点左下角「刷新」。");
+            });
+            return;
+        };
+
+        let Some(profile) = self.profile.clone() else {
+            ui.centered_and_justified(|ui| ui.label("这个设备还没有 profile。"));
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.heading(&device.name);
+            ui.label(egui::RichText::new(format!("{}×{}", device.columns, device.rows)).weak());
+            ui.separator();
+            ui.label(format!("Profile: {}", profile.id));
+        });
+
+        ui.add_space(6.0);
+
+        let cols = device.columns.max(1) as usize;
+        let rows = device.rows.max(1) as usize;
+
+        // 可用宽度决定键大小
+        let avail = ui.available_width().min(ui.available_height() - 90.0);
+        let cell = ((avail - (cols as f32 + 1.0) * 6.0) / cols as f32)
+            .min((avail - (rows as f32 + 1.0) * 6.0) / rows as f32)
+            .clamp(48.0, 132.0);
+
+        let mut clicked: Option<usize> = None;
+        let ctx = ui.ctx().clone();
+
+        egui::Grid::new("key_grid")
+            .spacing([6.0, 6.0])
+            .show(ui, |ui| {
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let idx = r * cols + c;
+                        let slot = profile.keys.get(idx).and_then(|s| s.as_ref());
+
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(cell, cell),
+                            egui::Sense::click(),
+                        );
+
+                        let selected = self.selected_slot == Some(idx);
+                        let bg = if selected {
+                            egui::Color32::from_rgb(56, 104, 172)
+                        } else {
+                            egui::Color32::from_rgb(34, 36, 43)
+                        };
+                        ui.painter().rect_filled(rect, 8.0, bg);
+
+                        if let Some(inst) = slot {
+                            if let Some(src) = key_image_source(inst) {
+                                if let Some(tex) = self.texture(&ctx, &src) {
+                                    let size = tex.size_vec2();
+                                    let scale =
+                                        (rect.width() / size.x).min(rect.height() / size.y);
+                                    let draw =
+                                        egui::Rect::from_center_size(rect.center(), size * scale);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        draw,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}", idx + 1),
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::from_rgb(70, 74, 84),
+                            );
+                        }
+
+                        if resp.clicked() {
+                            clicked = Some(idx);
+                        }
+
+                        if let Some(inst) = slot {
+                            resp.on_hover_text(format!(
+                                "{}\n{}\n{}",
+                                inst.action.name, inst.action.uuid, inst.context.position
+                            ));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+
+        if let Some(idx) = clicked {
+            self.selected_slot = Some(idx);
+            self.open_editor(idx);
+        }
+
+        // 编码器 / 触摸条（如果有）
+        if device.encoders > 0 || device.touchpoints > 0 {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("编码器 / 触摸条").small().weak());
+                if device.encoders > 0 {
+                    ui.label(egui::RichText::new(format!("{} 个旋钮", device.encoders)).small().weak());
+                }
+                if device.touchpoints > 0 {
+                    ui.label(egui::RichText::new(format!("{} 个触摸点", device.touchpoints)).small().weak());
+                }
+            });
+        }
+    }
+
+    fn open_editor(&mut self, idx: usize) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let Some(inst) = profile.keys.get(idx).and_then(|s| s.as_ref()).cloned() else {
+            self.editor = None;
+            return;
+        };
+        let plugin_dir = leandeck_core::events::frontend::plugins::plugin_dir(&inst.action.plugin);
+        self.editor = Some(ActionEditor::new(inst, plugin_dir.as_ref()));
+    }
+
+    fn editor_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(editor) = self.editor.as_mut() else {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("点一个按键来编辑它的设置").weak());
+            return;
+        };
+
+        let outcome = editor.ui(ui);
+        let context = editor.instance.context.clone();
+        let settings = editor.instance.settings.clone();
+
+        match outcome {
+            EditorOutcome::Apply => {
+                let rt = crate::rt().clone();
+                match rt.block_on(async {
+                    leandeck_core::events::frontend::instances::set_instance_settings(
+                        context.clone(),
+                        settings,
+                    )
+                    .await
+                }) {
+                    Ok(()) => {
+                        self.note("设置已保存");
+                        self.refresh_profile_snapshot();
+                    }
+                    Err(e) => self.error(format!("保存失败: {}", e.description)),
+                }
+            }
+            EditorOutcome::Discard => self.note("已放弃改动"),
+            EditorOutcome::None => {}
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+
+        let ctx = context.clone();
+        let mut do_remove = false;
+        let mut do_test = false;
+        ui.horizontal(|ui| {
+            if ui.button("测试按下").clicked() {
+                do_test = true;
+            }
+            if ui.button("删除此键").clicked() {
+                do_remove = true;
+            }
+        });
+
+        if do_test {
+            let rt = crate::rt().clone();
+            let c = leandeck_core::shared::Context::from(&ctx);
+            let _ = rt.block_on(async {
+                leandeck_core::events::frontend::instances::trigger_virtual_press(c).await
+            });
+            self.note("已触发按键");
+        }
+
+        if do_remove {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::instances::remove_instance(ctx.clone()).await
+            }) {
+                Ok(()) => {
+                    self.editor = None;
+                    self.selected_slot = None;
+                    self.reload_profile();
+                    self.note("已删除");
+                }
+                Err(e) => self.error(format!("删除失败: {}", e.description)),
+            }
+        }
+    }
+
+    fn actions_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("动作库");
+        ui.label(
+            egui::RichText::new("先在设备页点一个空键，再点这里的动作放置")
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            ui.label("搜索");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.action_filter)
+                    .hint_text("动作名或 UUID")
+                    .desired_width(220.0),
+            );
+            if ui.small_button("清空").clicked() {
+                self.action_filter.clear();
+            }
+        });
+
+        ui.add_space(4.0);
+
+        if self.categories.is_empty() {
+            ui.label("还没有安装任何插件。");
+            return;
+        }
+
+        let filter = self.action_filter.trim().to_lowercase();
+
+        // 先拍平数据，避免闭包里借用 self
+        let mut rows: Vec<(String, String, String)> = Vec::new(); // (category, name, uuid)
+        for (cat, category) in &self.categories {
+            for action in &category.actions {
+                if !action.visible_in_action_list {
+                    continue;
+                }
+                if !filter.is_empty()
+                    && !action.name.to_lowercase().contains(&filter)
+                    && !action.uuid.to_lowercase().contains(&filter)
+                {
+                    continue;
+                }
+                rows.push((cat.clone(), action.name.clone(), action.uuid.clone()));
+            }
+        }
+
+        let target_slot = self.selected_slot;
+        let mut place: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("action_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut current_cat = String::new();
+                for (cat, name, uuid) in &rows {
+                    if *cat != current_cat {
+                        if !current_cat.is_empty() {
+                            ui.add_space(6.0);
+                        }
+                        ui.label(egui::RichText::new(cat).strong());
+                        current_cat = cat.clone();
+                    }
+                    ui.horizontal(|ui| {
+                        let can = target_slot.is_some();
+                        if ui
+                            .add_enabled(can, egui::Button::new(name).min_size(egui::vec2(180.0, 0.0)))
+                            .clicked()
+                        {
+                            place = Some(uuid.clone());
+                        }
+                        ui.label(egui::RichText::new(uuid).small().weak());
+                    });
+                }
+                if rows.is_empty() {
+                    ui.label(egui::RichText::new("没有匹配的动作").weak());
+                }
+            });
+
+        if let Some(uuid) = place {
+            self.place_action(&uuid);
+        }
+    }
+
+    fn place_action(&mut self, uuid: &str) {
+        let (Some(device), Some(idx), Some(profile)) = (
+            self.selected_device.clone(),
+            self.selected_slot,
+            self.profile.clone(),
+        ) else {
+            self.error("先在设备页选一个键");
+            return;
+        };
+
+        let Some(action) = self
+            .categories
+            .iter()
+            .flat_map(|(_, c)| c.actions.iter())
+            .find(|a| a.uuid == uuid)
+            .cloned()
+        else {
+            return;
+        };
+
+        let context = leandeck_core::shared::Context {
+            device,
+            profile: profile.id,
+            controller: "Keypad".to_owned(),
+            position: idx as u8,
+        };
+
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::instances::create_instance(
+                leandeck_core::ui_sink::ui(),
+                action,
+                context,
+            )
+            .await
+        }) {
+            Ok(Some(_)) => {
+                self.reload_profile();
+                self.open_editor(idx);
+                self.note("已放置动作");
+            }
+            Ok(None) => self.error("这个动作不支持键盘位置"),
+            Err(e) => self.error(format!("放置失败: {}", e.description)),
+        }
+    }
+
+    fn plugins_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("插件");
+        ui.label(
+            egui::RichText::new(format!("已安装 {} 个", self.plugins.len()))
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        let mut reload: Option<String> = None;
+        let mut remove: Option<String> = None;
+        let mut settings: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("plugin_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for p in &self.plugins {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&p.name).strong());
+                                    if p.builtin {
+                                        ui.label(egui::RichText::new("内置").small().weak());
+                                    }
+                                    if p.registered {
+                                        ui.label(
+                                            egui::RichText::new("运行中")
+                                                .small()
+                                                .color(egui::Color32::from_rgb(130, 190, 130)),
+                                        );
+                                    } else {
+                                        ui.label(egui::RichText::new("未连接").small().weak());
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · v{} · {}",
+                                        p.author, p.version, p.id
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("重载").clicked() {
+                                        reload = Some(p.id.clone());
+                                    }
+                                    if p.has_settings_interface && ui.small_button("设置").clicked() {
+                                        settings = Some(p.id.clone());
+                                    }
+                                    if !p.builtin && ui.small_button("卸载").clicked() {
+                                        remove = Some(p.id.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            });
+
+        if let Some(id) = reload {
+            let rt = crate::rt().clone();
+            rt.block_on(async {
+                leandeck_core::events::frontend::plugins::reload_plugin(
+                    leandeck_core::ui_sink::ui(),
+                    id.clone(),
+                )
+                .await
+            });
+            self.note(format!("已重载 {id}"));
+            self.reload_all();
+        }
+
+        if let Some(id) = settings {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::plugins::show_settings_interface(id.clone()).await
+            }) {
+                Ok(()) => self.note(format!("{id} 的设置界面需要在插件内打开")),
+                Err(e) => self.error(format!("打开设置失败: {}", e.description)),
+            }
+        }
+
+        if let Some(id) = remove {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::plugins::remove_plugin(
+                    leandeck_core::ui_sink::ui(),
+                    id.clone(),
+                )
+                .await
+            }) {
+                Ok(()) => {
+                    self.note(format!("已卸载 {id}"));
+                    self.reload_all();
+                }
+                Err(e) => self.error(format!("卸载失败: {}", e.description)),
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(egui::RichText::new("安装插件").strong());
+        ui.horizontal(|ui| {
+            if ui.button("从 Elgato 导入").clicked() {
+                self.import_elgato();
+            }
+            if ui.button("打开插件目录").clicked() {
+                let dir = self.config.join("plugins");
+                std::fs::create_dir_all(&dir).ok();
+                let _ = open::that_detached(dir);
+            }
+        });
+        ui.label(
+            egui::RichText::new("导入会把 Elgato 的 .sdPlugin 复制到本应用目录（已存在的跳过）")
+                .small()
+                .weak(),
+        );
+    }
+
+    fn import_elgato(&mut self) {
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::plugins::import_from_elgato().await
+        }) {
+            Ok(list) if list.is_empty() => {
+                self.note("没有新的插件需要导入");
+            }
+            Ok(list) => {
+                self.note(format!("已导入 {} 个插件，正在重载…", list.len()));
+                // 立刻启动刚导入的插件
+                rt.block_on(async {
+                    leandeck_core::plugin::initialise_plugins();
+                });
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                self.reload_all();
+            }
+            Err(e) => self.error(format!("导入失败: {}", e.description)),
+        }
+    }
+
+    /// 从 Elgato 官方软件迁移全部配置（profile + 按键 + 图片）。
+    fn migrate_elgato(&mut self) {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == self.selected_device.as_ref())
+            .cloned()
+        else {
+            self.error("先选中一个设备");
+            return;
+        };
+
+        let profiles = leandeck_core::migrate::list_elgato_profiles();
+        if profiles.is_empty() {
+            self.error("没有找到 Elgato 的配置");
+            return;
+        }
+
+        let mut total_keys = 0usize;
+        let mut total_images = 0usize;
+        let mut created = Vec::new();
+        let mut current: Option<String> = None;
+        let mut warnings: Vec<String> = Vec::new();
+
+        for (_name, path) in &profiles {
+            match leandeck_core::migrate::migrate_profile(
+                path,
+                &device.id,
+                device.columns,
+                device.rows,
+            ) {
+                Ok(report) => {
+                    total_keys += report.keys_migrated;
+                    total_images += report.images_copied;
+                    created.extend(report.profiles);
+                    if let Some(c) = report.current_profile {
+                        current = Some(c);
+                    }
+                    warnings.extend(report.warnings);
+                }
+                Err(e) => warnings.push(format!("{}: {e}", path.display())),
+            }
+        }
+
+        // 切到迁移后的当前页
+        if let Some(target) = current.clone() {
+            let rt = crate::rt().clone();
+            let _ = rt.block_on(async {
+                leandeck_core::events::frontend::profiles::set_selected_profile(
+                    device.id.clone(),
+                    target,
+                )
+                .await
+            });
+        }
+
+        self.reload_profiles();
+        self.reload_profile();
+
+        let msg = format!(
+            "迁移完成：{} 个 profile、{} 个按键、{} 张图",
+            created.len(),
+            total_keys,
+            total_images
+        );
+        if warnings.is_empty() {
+            self.note(msg);
+        } else {
+            self.note(format!("{msg}（{} 条提示）", warnings.len()));
+            for w in warnings.iter().take(5) {
+                log::warn!("迁移: {w}");
+            }
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("设置");
+        ui.add_space(4.0);
+
+        let mut s = self.settings.clone();
+        let mut changed = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("亮度");
+                        let mut b = s.brightness;
+                        if ui.add(egui::Slider::new(&mut b, 0..=100)).changed() {
+                            s.brightness = b;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("旋转");
+                        let mut r = s.rotation;
+                        let mut rot_changed = false;
+                        egui::ComboBox::from_id_salt("rot")
+                            .selected_text(format!("{r}°"))
+                            .show_ui(ui, |ui| {
+                                for opt in [0u16, 90, 180, 270] {
+                                    rot_changed |= ui
+                                        .selectable_value(&mut r, opt, format!("{opt}°"))
+                                        .changed();
+                                }
+                            });
+                        if rot_changed {
+                            s.rotation = r;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("睡眠超时（分钟）");
+                        let mut m = s.sleep_timeout_minutes;
+                        if ui.add(egui::DragValue::new(&mut m).range(0..=600)).changed() {
+                            s.sleep_timeout_minutes = m;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("锁屏时睡眠");
+                        if ui.checkbox(&mut s.sleep_when_computer_locked, "").changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("开机自动启动");
+                        if ui.checkbox(&mut s.autolaunch, "").changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("显示背景");
+                        if ui.checkbox(&mut s.background, "").changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("开发者模式");
+                        if ui.checkbox(&mut s.developer, "").changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("从 Elgato 官方软件迁移").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "把官方软件里的全部 profile、按键、图标搬过来。已存在的同名 profile 会被覆盖。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui.button("迁移全部配置").clicked() {
+                    self.migrate_elgato();
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("目录").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("配置：");
+                    ui.monospace(self.config.display().to_string());
+                    if ui.small_button("打开").clicked() {
+                        let _ = open::that_detached(&self.config);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("日志：");
+                    ui.monospace(self.logs.display().to_string());
+                    if ui.small_button("打开").clicked() {
+                        let _ = open::that_detached(&self.logs);
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("关于").strong());
+                ui.label(format!(
+                    "LeanDeck v{} · {} · 无 webview",
+                    leandeck_core::built_info::PKG_VERSION,
+                    leandeck_core::built_info::TARGET
+                ));
+            });
+
+        if changed {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::settings::set_settings(
+                    leandeck_core::ui_sink::ui(),
+                    s.clone(),
+                )
+                .await
+            }) {
+                Ok(()) => {
+                    self.settings = s;
+                    self.note("设置已保存");
+                }
+                Err(e) => self.error(format!("保存失败: {}", e.description)),
+            }
+        }
+    }
+}
+
+impl eframe::App for LeanDeckApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let focused = ctx.input(|i| i.focused);
+        self.visible.store(focused, Ordering::Relaxed);
+
+        self.drain_events();
+
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(210.0)
+            .show(ctx, |ui| self.sidebar(ui));
+
+        if self.tab == Tab::Devices {
+            egui::SidePanel::right("editor")
+                .resizable(true)
+                .default_width(330.0)
+                .min_width(260.0)
+                .show(ctx, |ui| {
+                    ui.add_space(6.0);
+                    self.editor_panel(ui);
+                });
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            match self.tab {
+                Tab::Devices => self.devices_page(ui),
+                Tab::Actions => self.actions_page(ui),
+                Tab::Plugins => self.plugins_page(ui),
+                Tab::Settings => self.settings_page(ui),
+            }
+        });
+
+        // 设备页可见且窗口聚焦时，1 秒刷一次键面快照（内存克隆，无 I/O）。
+        if self.tab == Tab::Devices && focused {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+/// 取一个实例当前应显示的图片来源（data URI 或文件路径）。
+fn key_image_source(inst: &ActionInstance) -> Option<String> {
+    let state = inst
+        .states
+        .get(inst.current_state as usize)
+        .or_else(|| inst.states.first())?;
+
+    if let Some(over) = &state.image_override {
+        if !over.is_empty() {
+            return Some(over.clone());
+        }
+    }
+    if state.image.is_empty() {
+        None
+    } else {
+        Some(state.image.clone())
+    }
+}
+
+/// 解码 data URI 或本地图片文件。
+fn decode_source(source: &str) -> Option<egui::ColorImage> {
+    let bytes = if source.starts_with("data:") {
+        let (_, b64) = source.split_once(',')?;
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(b64).ok()?
+    } else {
+        // SVG 需要额外渲染器，直接跳过（只在动作库图标里出现）
+        if source.to_lowercase().ends_with(".svg") {
+            return None;
+        }
+        std::fs::read(source).ok()?
+    };
+
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+/// 装中文字体（egui 自带字体没有 CJK）。
+///
+/// ## 为什么用 mmap
+///
+/// 微软雅黑 `.ttc` 有 19 MB。若用 `std::fs::read` 读进来，这 19 MB 会变成
+/// **私有内存**，加上 fontdue 建的字形索引，实测多占 38 MB。
+///
+/// 改用只读内存映射后，字体页由系统按需调入、可被回收，进程私有内存几乎
+/// 不增加（映射部分算在 shared/file-backed 里）。字形索引仍然要建，但只
+/// 覆盖实际用到的字符集。
+fn install_fonts(ctx: &egui::Context) {
+    // 实验开关：LEANDECK_NO_CJK=1 跳过中文字体，用于归因内存
+    if std::env::var_os("LEANDECK_NO_CJK").is_some() {
+        log::warn!("已跳过中文字体（实验模式）");
+        return;
+    }
+
+    let candidates = ["msyh.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"];
+    let Some(map) = candidates.iter().find_map(|name| {
+        let path = PathBuf::from(std::env::var_os("WINDIR")?)
+            .join("Fonts")
+            .join(name);
+        let file = std::fs::File::open(path).ok()?;
+        // SAFETY: 字体文件在系统字体目录，运行期不会被改写。
+        unsafe { memmap2::Mmap::map(&file).ok() }
+    }) else {
+        log::warn!("未找到中文字体，界面中文可能显示为方块");
+        return;
+    };
+
+    let bytes: &'static [u8] = {
+        // 把 Mmap 句柄泄漏成 'static，切片直接指向映射页，
+        // 不发生任何字节复制。
+        let leaked: &'static memmap2::Mmap = Box::leak(Box::new(map));
+        &leaked[..]
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}

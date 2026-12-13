@@ -46,6 +46,9 @@ chrono = "0.4"
 font-loader = "0.11"
 psp = { git = "https://github.com/pewsheen/psp", rev = "d2936425122e26822a2c126e958ca966cac82b3c" }
 
+# 内置动作：热键模拟 / 打开网址 / 启动程序
+enigo = { version = "0.5", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

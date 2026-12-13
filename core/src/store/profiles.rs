@@ -52,8 +52,19 @@ impl ProfileStores {
 			let plugins_dir = config_dir().join("plugins");
 			let registered = crate::events::registered_plugins().await;
 			let keep_instance = |instance: &ActionInstance| -> bool {
-				instance.action.plugin == "opendeck"
-					|| (plugins_dir.join(&instance.action.plugin).exists() && (!registered.contains(&instance.action.plugin) || actions.iter().any(|v| v.uuid == instance.action.uuid)))
+				// LeanDeck 自己的内置动作（多动作、切换动作）
+				if instance.action.plugin == "opendeck" {
+					return true;
+				}
+				// Elgato 官方内置动作：由 core 的 builtin_actions 直接执行，
+				// 没有对应的插件目录。迁移过来的 profile 全靠这条分支保留。
+				if instance.action.uuid.starts_with("com.elgato.streamdeck.") {
+					return true;
+				}
+				// 第三方插件：目录存在才算有效
+				plugins_dir.join(&instance.action.plugin).exists()
+					&& (!registered.contains(&instance.action.plugin)
+						|| actions.iter().any(|v| v.uuid == instance.action.uuid))
 			};
 			for slot in store.value.keys.iter_mut().chain(store.value.sliders.iter_mut()).chain(store.value.infobars.iter_mut()) {
 				if let Some(instance) = slot {

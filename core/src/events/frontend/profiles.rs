@@ -94,3 +94,111 @@ pub async fn rerender_images(_app: &dyn crate::UiSink) -> Result<(), anyhow::Err
 	crate::ui().emit("rerender_images", serde_json::to_value(&()).unwrap_or(serde_json::Value::Null));
 	Ok(())
 }
+
+/// 新建一个空 profile（可选从另一个 profile 复制内容）。
+///
+/// `template` 为 `Some(id)` 时复制该 profile 的键位；为 `None` 时创建全空布局。
+pub async fn create_profile(device: String, id: String, template: Option<String>) -> Result<(), Error> {
+	if id.trim().is_empty() {
+		return Err(Error::new("profile 名不能为空".to_owned()));
+	}
+
+	let mut locks = acquire_locks_mut().await;
+	let Some(info) = DEVICES.get(&device).map(|d| d.clone()) else {
+		return Err(Error::new(format!("device {device} not found")));
+	};
+
+	// 已经存在就拒绝，避免覆盖用户数据
+	if get_device_profiles(&device).map(|v| v.contains(&id)).unwrap_or(false) {
+		return Err(Error::new(format!("profile {id} 已存在")));
+	}
+
+	// 模板内容（若给了）
+	let template_profile = match &template {
+		Some(template_id) => Some(locks.profile_stores.get_profile_store(&info, template_id)?.value.clone()),
+		None => None,
+	};
+
+	// get_profile_store_mut 在 store 不存在时会自动建一个全空布局，
+	// 顺便完成 keys/sliders/infobars 的尺寸初始化。
+	let store = locks.profile_stores.get_profile_store_mut(&info, &id).await?;
+
+	if let Some(mut source) = template_profile {
+		source.id = id.clone();
+		source.stale = false;
+		store.value = source;
+	}
+
+	store.value.id = id;
+	store.value.stale = true;
+	store.save()?;
+	drop(locks);
+
+	// 通知 UI 刷新 profile 列表
+	crate::ui().emit("profiles", serde_json::Value::Null);
+	Ok(())
+}
+/// profile 导航栈：记录从哪个 profile 进来的，供「返回上级」使用。
+///
+/// Elgato 的 profile 是树形结构（子 profile 有 parent），LeanDeck 存的是
+/// 扁平文件列表。用运行时栈来模拟，重启后清空（可接受：用户重新点进去即可）。
+static PROFILE_STACK: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>> =
+	std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 切换 profile，并记录导航栈（供「返回上级」）。
+pub async fn navigate_to_profile(device: String, target: String) -> Result<(), Error> {
+	// 记下当前 profile 作为「上级」
+	let current = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		stores.get_selected_profile(&device).ok()
+	};
+	if let Some(current) = current {
+		if current != target {
+			if let Ok(mut stack) = PROFILE_STACK.lock() {
+				stack.entry(device.clone()).or_default().push(current);
+			}
+		}
+	}
+
+	set_selected_profile(device, target).await
+}
+
+/// 返回上一个 profile（Elgato 的「返回上级」）。
+pub async fn back_to_parent_profile(device: String) -> Result<(), Error> {
+	let previous = PROFILE_STACK
+		.lock()
+		.ok()
+		.and_then(|mut stack| stack.get_mut(&device).and_then(|v| v.pop()));
+
+	match previous {
+		Some(prev) => set_selected_profile(device, prev).await,
+		None => {
+			log::debug!("profile 栈为空，无法返回上级");
+			Ok(())
+		}
+	}
+}
+
+/// 翻页。LeanDeck 的 profile 是独立文件，没有「页」的概念，
+/// 这里映射成按名字顺序切到上/下一个 profile，保证按键不会失效。
+pub async fn switch_page(device: String, direction: i32) -> Result<(), Error> {
+	let mut profiles = get_device_profiles(&device)?;
+	if profiles.len() < 2 {
+		return Ok(());
+	}
+	profiles.sort();
+
+	let current = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		stores.get_selected_profile(&device)?
+	};
+
+	let idx = profiles.iter().position(|p| *p == current).unwrap_or(0);
+	let next = if direction >= 0 {
+		(idx + 1) % profiles.len()
+	} else {
+		(idx + profiles.len() - 1) % profiles.len()
+	};
+
+	set_selected_profile(device, profiles[next].clone()).await
+}

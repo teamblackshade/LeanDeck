@@ -504,5 +504,45 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 			],
 		},
 	);
+
+	// Elgato 官方内置动作。原版把它们的实现编译进了 StreamDeck.exe，
+	// 插件目录里没有对应文件夹。LeanDeck 在 `builtin_actions` 里重新实现了
+	// 这些动作，并在这里登记，这样动作库能列出它们、迁移的 profile 也能通过
+	// `create_instance` 的校验。
+	hashmap.insert(
+		"Elgato 内置".to_owned(),
+		Category {
+			icon: None,
+			actions: vec![
+				builtin_action("Hotkey", "com.elgato.streamdeck.system.hotkey", "发送键盘组合键"),
+				builtin_action("Text", "com.elgato.streamdeck.system.text", "输入一段文本"),
+				builtin_action("Open", "com.elgato.streamdeck.system.open", "打开文件或目录"),
+				builtin_action("Open Application", "com.elgato.streamdeck.system.openapp", "启动应用"),
+				builtin_action("Website", "com.elgato.streamdeck.system.website", "打开网址"),
+				builtin_action("Multimedia", "com.elgato.streamdeck.system.multimedia", "媒体键"),
+				builtin_action("Brightness", "com.elgato.streamdeck.system.keybrightness", "调整设备背光"),
+				builtin_action("Sleep", "com.elgato.streamdeck.system.sleep", "让设备休眠"),
+				builtin_action("Switch Profile", "com.elgato.streamdeck.profile.openchild", "进入子 profile"),
+				builtin_action("Back", "com.elgato.streamdeck.profile.backtoparent", "返回上级 profile"),
+				builtin_action("Next Page", "com.elgato.streamdeck.page.next", "下一个 profile"),
+				builtin_action("Previous Page", "com.elgato.streamdeck.page.previous", "上一个 profile"),
+			],
+		},
+	);
+
 	RwLock::new(hashmap)
 });
+
+/// 构造一个内置动作的清单项。
+fn builtin_action(name: &str, uuid: &str, tooltip: &str) -> Action {
+	serde_json::from_value(serde_json::json!({
+		"name": name,
+		"uuid": uuid,
+		"plugin": uuid.rsplit_once('.').map(|(p, _)| p).unwrap_or(uuid),
+		"tooltip": tooltip,
+		"controllers": ["Keypad"],
+		"states": [{ "image": "" }],
+		"supported_in_multi_actions": true
+	}))
+	.expect("内置动作清单项格式固定，不会失败")
+}

@@ -1,0 +1,36 @@
+[package]
+name = "leandeck-gui"
+version = "2.14.3"
+description = "LeanDeck native GUI (egui, no webview)"
+authors = ["Team Blackshade"]
+license = "GPL-3.0-or-later"
+edition = "2024"
+
+[[bin]]
+name = "leandeck"
+path = "src/main.rs"
+
+[dependencies]
+leandeck-core = { path = "../core" }
+
+# GUI：立即模式，纯 Rust，无系统 webview
+# glow (OpenGL) 而非 wgpu：实测 wgpu/DX12 空窗口私有内存 490 MB，
+# glow 只有 68 MB。差距 7 倍，对「极致省内存」目标是决定性的。
+eframe = { version = "0.32", default-features = false, features = [
+  "default_fonts",
+  "glow",
+] }
+egui = "0.32"
+egui_extras = { version = "0.32", features = ["image"] }
+
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde_json = "1"
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+base64 = "0.22"
+open = "5.3"
+memmap2 = "0.9"
+anyhow = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }

@@ -114,6 +114,25 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		)
 		.await?;
 	} else {
+		// 内置动作（Elgato 编译进 exe 的那些）由 core 直接执行，
+		// 不经过 WebSocket。这样迁移过来的 profile 立刻可用。
+		if crate::builtin_actions::handles(&instance.action.uuid) {
+			let clone = instance.clone();
+			drop(locks);
+			match crate::builtin_actions::execute(&clone).await {
+				Ok(true) => return Ok(()),
+				Ok(false) => {
+					// 不支持的内置动作：落回通用路径（会被排队到不存在的插件）
+					log::warn!("未实现的内置动作: {}", clone.action.uuid);
+					return Ok(());
+				}
+				Err(error) => {
+					log::warn!("内置动作 {} 执行失败: {error}", clone.action.uuid);
+					return Ok(());
+				}
+			}
+		}
+
 		send_to_plugin(
 			&instance.action.plugin,
 			&KeyEvent {

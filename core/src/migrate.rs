@@ -1,0 +1,623 @@
+//! 从 Elgato Stream Deck 官方软件迁移配置。
+//!
+//! ## 为什么需要专门的转换器
+//!
+//! 两边的数据模型完全不同：
+//!
+//! ```text
+//! Elgato ProfilesV3/<uuid>.sdProfile/
+//!     manifest.json                    ← Pages 列表 + 当前页
+//!     Profiles/<page-uuid>/manifest.json  ← 每页的按键
+//!     Images/*.png                     ← 键面图
+//!
+//! LeanDeck profiles/<device>/<name>.json
+//!     { id, keys: [...], sliders: [...], infobars: [...] }
+//! ```
+//!
+//! 所以要做三件事：
+//!
+//! 1. **拍平页结构**：Elgato 的「页」在 LeanDeck 里变成独立的 profile
+//! 2. **坐标转索引**：Elgato 用 `"行,列"` 字符串，LeanDeck 用 `row * columns + col`
+//! 3. **图片落地**：Elgato 的 `Images/xxx.png` 要复制到 LeanDeck 的 images 目录
+//!
+//! ## 动作 UUID 不需要改写
+//!
+//! Elgato 内置动作（`com.elgato.streamdeck.*`）由 [`crate::builtin_actions`]
+//! 执行，第三方插件动作由插件自己处理。所以 UUID 原样保留即可。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, anyhow};
+use serde::Deserialize;
+
+/// Elgato V3 profile 的顶层 manifest。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[allow(dead_code)]
+struct V3Manifest {
+	#[serde(default)]
+	name: String,
+	#[serde(default)]
+	device: Option<V3Device>,
+	#[serde(default)]
+	pages: Option<V3Pages>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[allow(dead_code)]
+struct V3Device {
+	#[serde(default)]
+	uuid: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct V3Pages {
+	#[serde(default)]
+	current: String,
+	#[serde(default)]
+	pages: Vec<String>,
+}
+
+/// 单页 manifest。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct V3Page {
+	#[serde(default)]
+	controllers: Vec<V3Controller>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct V3Controller {
+	#[serde(default, rename = "Type")]
+	controller_type: String,
+	/// 键是 `"行,列"`。Elgato 对空页会写 `"Actions": null`。
+	#[serde(default, deserialize_with = "null_as_empty_map")]
+	actions: std::collections::HashMap<String, V3Action>,
+}
+
+/// Elgato 对空页写 `"Actions": null`，serde 默认会拒绝。这里当作空表。
+fn null_as_empty_map<'de, D>(
+	deserializer: D,
+) -> Result<std::collections::HashMap<String, V3Action>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	use serde::Deserialize;
+	let opt = Option::<std::collections::HashMap<String, V3Action>>::deserialize(deserializer)?;
+	Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct V3Action {
+	#[serde(default)]
+	name: String,
+	#[serde(default, rename = "UUID")]
+	uuid: String,
+	#[serde(default)]
+	settings: serde_json::Value,
+	#[serde(default)]
+	states: Vec<V3State>,
+	#[serde(default)]
+	state: u16,
+	/// 多动作的子动作。
+	#[serde(default)]
+	actions: Vec<V3SubActionGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct V3SubActionGroup {
+	#[serde(default)]
+	actions: Vec<V3Action>,
+}
+
+
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+#[allow(dead_code)]
+struct V3State {
+	#[serde(default)]
+	image: String,
+	#[serde(default)]
+	title: String,
+	#[serde(default)]
+	show_title: bool,
+	#[serde(default)]
+	title_color: String,
+	#[serde(default)]
+	title_alignment: String,
+	#[serde(default)]
+	font_family: String,
+	#[serde(default)]
+	font_size: u16,
+}
+
+/// 迁移结果统计。
+#[derive(Debug, Default)]
+pub struct MigrationReport {
+	pub profiles: Vec<String>,
+	/// Elgato 里当时选中的那一页对应的 profile 名。
+	pub current_profile: Option<String>,
+	pub keys_migrated: usize,
+	pub keys_skipped: usize,
+	pub images_copied: usize,
+	pub warnings: Vec<String>,
+}
+
+impl MigrationReport {
+	pub fn summary(&self) -> String {
+		let mut s = format!(
+			"迁移 {} 个 profile，{} 个按键",
+			self.profiles.len(),
+			self.keys_migrated
+		);
+		if self.keys_skipped > 0 {
+			s.push_str(&format!("，跳过 {} 个（插件不存在）", self.keys_skipped));
+		}
+		if self.images_copied > 0 {
+			s.push_str(&format!("，复制 {} 张图", self.images_copied));
+		}
+		s
+	}
+}
+
+/// 定位 Elgato 的 ProfilesV3 目录。
+pub fn elgato_profiles_dir() -> Option<PathBuf> {
+	let appdata = std::env::var_os("APPDATA")?;
+	let dir = PathBuf::from(appdata)
+		.join("Elgato")
+		.join("StreamDeck")
+		.join("ProfilesV3");
+	dir.is_dir().then_some(dir)
+}
+
+/// 列出 Elgato 里所有可迁移的 profile 包。
+pub fn list_elgato_profiles() -> Vec<(String, PathBuf)> {
+	let Some(dir) = elgato_profiles_dir() else {
+		return Vec::new();
+	};
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return Vec::new();
+	};
+
+	let mut out = Vec::new();
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if !path.is_dir() {
+			continue;
+		}
+		if path.extension().and_then(|e| e.to_str()) != Some("sdProfile") {
+			continue;
+		}
+		let name = read_v3_manifest(&path)
+			.map(|m| m.name)
+			.unwrap_or_else(|_| {
+				path.file_stem()
+					.map(|s| s.to_string_lossy().into_owned())
+					.unwrap_or_default()
+			});
+		out.push((name, path));
+	}
+	out.sort_by(|a, b| a.0.cmp(&b.0));
+	out
+}
+
+fn read_v3_manifest(dir: &Path) -> anyhow::Result<V3Manifest> {
+	let text = std::fs::read_to_string(dir.join("manifest.json"))
+		.context("读不到 Elgato profile 的 manifest.json")?;
+	serde_json::from_str(text.trim_start_matches('\u{feff}'))
+		.context("Elgato profile manifest 解析失败")
+}
+
+/// 把一个 Elgato profile 包迁移成若干个 LeanDeck profile 文件。
+///
+/// `device` 是 LeanDeck 的设备 id（`sd-<serial>`），`columns`/`rows` 用于
+/// 把 `"行,列"` 坐标换成线性索引。
+pub fn migrate_profile(
+	elgato_profile: &Path,
+	device: &str,
+	columns: u8,
+	rows: u8,
+) -> anyhow::Result<MigrationReport> {
+	let manifest = read_v3_manifest(elgato_profile)?;
+	let mut report = MigrationReport::default();
+
+	let pages_dir = elgato_profile.join("Profiles");
+	if !pages_dir.is_dir() {
+		return Err(anyhow!("profile 里没有 Profiles 目录"));
+	}
+
+	let base_name = if manifest.name.is_empty() {
+		"Migrated".to_owned()
+	} else {
+		manifest.name.clone()
+	};
+
+	// 页列表：manifest 里的 `Pages` 只列**主页面**，Elgato 的子文件夹
+	// （Create Folder 动作指向的 profile）是独立的页目录，不在这个列表里。
+	// 所以要把目录扫描的结果也并进来，否则会漏掉所有子文件夹的内容。
+	let mut page_ids: Vec<String> = manifest
+		.pages
+		.as_ref()
+		.map(|p| p.pages.clone())
+		.unwrap_or_default();
+
+	// 扫描目录，补齐 Pages 里没有的（子文件夹）
+	let mut on_disk: Vec<String> = Vec::new();
+	if let Ok(entries) = std::fs::read_dir(&pages_dir) {
+		for entry in entries.flatten() {
+			if entry.path().is_dir() {
+				if let Some(name) = entry.file_name().to_str() {
+					on_disk.push(name.to_owned());
+				}
+			}
+		}
+	}
+	on_disk.sort();
+
+	// 保持 manifest 里的顺序在前，其余按目录名补在后面
+	for id in on_disk {
+		if !page_ids.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
+			page_ids.push(id);
+		}
+	}
+
+	let current_page = manifest
+		.pages
+		.as_ref()
+		.map(|p| p.current.to_lowercase())
+		.unwrap_or_default();
+
+	for (index, page_id) in page_ids.iter().enumerate() {
+		let page_path = pages_dir.join(page_id).join("manifest.json");
+		if !page_path.is_file() {
+			report
+				.warnings
+				.push(format!("页 {page_id} 缺少 manifest.json"));
+			continue;
+		}
+
+		let text = match std::fs::read_to_string(&page_path) {
+			Ok(t) => t,
+			Err(_) => {
+				report
+					.warnings
+					.push(format!("页 {page_id} 读取失败，已跳过"));
+				continue;
+			}
+		};
+		let page: V3Page = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+			Ok(p) => p,
+			Err(error) => {
+				report
+					.warnings
+					.push(format!("页 {page_id} 解析失败（{error}），已跳过"));
+				continue;
+			}
+		};
+
+		// profile 名：第一页用原名，后续页加序号（Elgato 的「页」在这里
+		// 变成独立 profile，用户可以像切换 profile 一样切换）
+		let profile_name = if index == 0 {
+			base_name.clone()
+		} else {
+			format!("{base_name} {index}")
+		};
+
+		let mut profile = build_profile(&page, page_id, &profile_name, device, columns, rows, &mut report)?;
+
+		// 图片：从 Elgato 的页目录复制到 LeanDeck 的 images 目录
+		let elgato_images = elgato_profile.join("Profiles").join(page_id).join("Images");
+		copy_images(&elgato_images, device, &profile_name, &mut report);
+
+		// 把 `Images/xxx.png` 改写成 LeanDeck 的绝对路径
+		rewrite_image_paths(&mut profile, device, &profile_name);
+
+		// 写 profile 文件
+		write_profile(device, &profile_name, &profile)?;
+		report.profiles.push(profile_name.clone());
+
+		// 记录哪一页是 Elgato 的当前页（调用方据此设默认选中）
+		if page_id.to_lowercase() == current_page {
+			report.current_profile = Some(profile_name);
+		}
+	}
+
+	Ok(report)
+}
+
+/// 把一页的 actions 转成 LeanDeck 的 Profile。
+fn build_profile(
+	page: &V3Page,
+	page_id: &str,
+	profile_name: &str,
+	device: &str,
+	columns: u8,
+	rows: u8,
+	report: &mut MigrationReport,
+) -> anyhow::Result<crate::shared::Profile> {
+	let key_count = (columns as usize) * (rows as usize);
+
+	let mut profile = crate::shared::Profile {
+		id: profile_name.to_owned(),
+		keys: vec![None; key_count],
+		sliders: Vec::new(),
+		infobars: Vec::new(),
+		stale: false,
+	};
+
+	for controller in &page.controllers {
+		// 只处理键盘；旋钮/触摸条 LeanDeck 目前用不上
+		if controller.controller_type != "Keypad" {
+			continue;
+		}
+
+		for (position, action) in &controller.actions {
+			let Some(index) = position_to_index(position, columns) else {
+				report
+					.warnings
+					.push(format!("无法解析位置 {position}"));
+				continue;
+			};
+			if index >= key_count {
+				report.keys_skipped += 1;
+				report
+					.warnings
+					.push(format!("位置 {position} 超出设备范围"));
+				continue;
+			}
+
+			let instance = match convert_action(action, device, profile_name, index as u8) {
+				Some(i) => i,
+				None => {
+					report.keys_skipped += 1;
+					continue;
+				}
+			};
+
+			profile.keys[index] = Some(instance);
+			report.keys_migrated += 1;
+		}
+	}
+
+	let _ = page_id;
+	Ok(profile)
+}
+
+/// `"a,b"` → 线性索引。
+///
+/// **Elgato 的键位字符串是 `"列,行"`，不是 `"行,列"`。**
+/// 这一点很容易搞错：Stream Deck XL 是 8 列 × 4 行，而 Elgato 的键位
+/// 形如 `"7,3"`（第 8 列、第 4 行），如果按「行,列」解读就会算成第 8 行，
+/// 超出设备范围。
+fn position_to_index(position: &str, columns: u8) -> Option<usize> {
+	let (col, row) = position.split_once(',')?;
+	let col: usize = col.trim().parse().ok()?;
+	let row: usize = row.trim().parse().ok()?;
+	Some(row * columns as usize + col)
+}
+
+/// 把一个 Elgato action 转成 LeanDeck 的 ActionInstance。
+fn convert_action(
+	action: &V3Action,
+	device: &str,
+	profile: &str,
+	position: u8,
+) -> Option<crate::shared::ActionInstance> {
+	if action.uuid.is_empty() {
+		return None;
+	}
+
+	// 插件 id：Elgato 把插件 UUID 放在 Plugin.UUID；内置动作没有 plugin 字段，
+	// 但它们的 UUID 前缀就是 com.elgato.streamdeck
+	// 插件 id：不能直接信 Elgato 的 `Plugin.UUID` —— 它在不同动作里语义不一致
+	// （有时是插件 id，有时是完整 action UUID）。统一从 action UUID 推导：
+	//
+	//   com.elgato.streamdeck.system.openapp   → com.elgato.streamdeck.system
+	//   com.teamblackshade.media-keys.previous → com.teamblackshade.media-keys
+	//   io.bitfocus.companion-plugin.action    → io.bitfocus.companion-plugin
+	//
+	// 推导结果对内置动作和第三方插件都正确。
+	let plugin_id = action
+		.uuid
+		.rsplit_once('.')
+		.map(|(prefix, _)| prefix.to_owned())
+		.unwrap_or_else(|| action.uuid.clone());
+
+	let states = if action.states.is_empty() {
+		vec![crate::shared::ActionState::default()]
+	} else {
+		action
+			.states
+			.iter()
+			.map(|s| crate::shared::ActionState {
+				image: s.image.clone(),
+				image_override: None,
+				image_scale: 100,
+				background_colour: String::new(),
+				name: action.name.clone(),
+				text: s.title.clone(),
+				text_override: None,
+				show: s.show_title,
+				colour: if s.title_color.is_empty() {
+					"#ffffff".to_owned()
+				} else {
+					s.title_color.clone()
+				},
+				..Default::default()
+			})
+			.collect()
+	};
+
+	// 多动作：把子动作也转过来
+	let children = if action.uuid.ends_with("multiactions.routine") {
+		let mut kids = Vec::new();
+		for (group_index, group) in action.actions.iter().enumerate() {
+			for (child_index, child) in group.actions.iter().enumerate() {
+				if let Some(mut instance) =
+					convert_action(child, device, profile, position)
+				{
+					instance.context.index = (group_index * 100 + child_index) as u16;
+					kids.push(instance);
+				}
+			}
+		}
+		(!kids.is_empty()).then_some(kids)
+	} else {
+		None
+	};
+
+	Some(crate::shared::ActionInstance {
+		action: crate::shared::Action {
+			name: if action.name.is_empty() {
+				action.uuid.clone()
+			} else {
+				action.name.clone()
+			},
+			uuid: action.uuid.clone(),
+			plugin: plugin_id,
+			tooltip: String::new(),
+			icon: String::new(),
+			disable_automatic_states: false,
+			visible_in_action_list: true,
+			supported_in_multi_actions: true,
+			property_inspector: String::new(),
+			controllers: vec!["Keypad".to_owned()],
+			encoder: None,
+			states: states.clone(),
+		},
+		context: crate::shared::ActionContext {
+			device: device.to_owned(),
+			profile: profile.to_owned(),
+			controller: "Keypad".to_owned(),
+			position,
+			index: 0,
+		},
+		states,
+		current_state: action.state,
+		settings: action.settings.clone(),
+		children,
+	})
+}
+
+/// 把 `Images/xxx.png` 改写成 LeanDeck 的绝对路径。
+///
+/// LeanDeck 的 `ActionState.image` 支持两种值：`data:` URI 或绝对文件路径。
+/// Elgato 存的是相对路径（`Images/xxx.png`），必须换成绝对路径，
+/// 否则 UI 和设备端都读不到。
+fn rewrite_image_paths(profile: &mut crate::shared::Profile, device: &str, profile_name: &str) {
+	let images_root = crate::shared::config_dir()
+		.join("images")
+		.join(device)
+		.join(profile_name);
+
+	let rewrite = |state: &mut crate::shared::ActionState| {
+		let image = state.image.trim();
+		if image.is_empty() || image.starts_with("data:") {
+			return;
+		}
+		// Elgato 的写法是 `Images/<file>`，去掉前缀只留文件名
+		let file = image
+			.rsplit('/')
+			.next()
+			.unwrap_or(image)
+			.trim();
+
+		let candidate = images_root.join(file);
+		if candidate.is_file() {
+			state.image = candidate.to_string_lossy().into_owned();
+		} else {
+			// 图没复制成功：清空，避免 UI 去读不存在的文件
+			state.image.clear();
+		}
+	};
+
+	for slot in profile.keys.iter_mut().chain(profile.sliders.iter_mut()) {
+		if let Some(instance) = slot {
+			for state in &mut instance.states {
+				rewrite(state);
+			}
+			// 清单里的 states 也要改，否则动作库里显示不出图标
+			for state in &mut instance.action.states {
+				rewrite(state);
+			}
+			if let Some(children) = &mut instance.children {
+				for child in children {
+					for state in &mut child.states {
+						rewrite(state);
+					}
+				}
+			}
+		}
+	}
+}
+
+/// 复制键面图到 LeanDeck 的 images 目录。
+///
+/// LeanDeck 的图片路径格式是 `<config>/images/<device>/<profile>/<file>`。
+fn copy_images(elgato_images: &Path, device: &str, profile: &str, report: &mut MigrationReport) {
+	if !elgato_images.is_dir() {
+		return;
+	}
+
+	let target = crate::shared::config_dir()
+		.join("images")
+		.join(device)
+		.join(profile);
+	if std::fs::create_dir_all(&target).is_err() {
+		return;
+	}
+
+	let Ok(entries) = std::fs::read_dir(elgato_images) else {
+		return;
+	};
+
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if !path.is_file() {
+			continue;
+		}
+		let Some(name) = path.file_name() else { continue };
+		if std::fs::copy(&path, target.join(name)).is_ok() {
+			report.images_copied += 1;
+		}
+	}
+}
+
+/// 写 LeanDeck 的 profile 文件。
+fn write_profile(device: &str, name: &str, profile: &crate::shared::Profile) -> anyhow::Result<()> {
+	let dir = crate::shared::config_dir().join("profiles").join(device);
+	std::fs::create_dir_all(&dir)?;
+	let path = dir.join(format!("{name}.json"));
+	let json = serde_json::to_string_pretty(profile)?;
+	std::fs::write(&path, json)
+		.with_context(|| format!("写入 {} 失败", path.display()))?;
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_position_string() {
+		// Elgato 的格式是 "列,行"，XL 是 8 列 4 行
+		assert_eq!(position_to_index("0,0", 8), Some(0));
+		assert_eq!(position_to_index("7,0", 8), Some(7));
+		assert_eq!(position_to_index("0,1", 8), Some(8));
+		assert_eq!(position_to_index("7,3", 8), Some(31));
+		assert_eq!(position_to_index("bad", 8), None);
+	}
+
+	#[test]
+	fn rejects_out_of_range_position() {
+		// 8 列 4 行 = 32 键，行 4 越界（行号是第二个数）
+		let idx = position_to_index("0,4", 8).unwrap();
+		assert!(idx >= 32);
+	}
+}
