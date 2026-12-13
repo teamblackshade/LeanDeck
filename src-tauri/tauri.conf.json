@@ -28,7 +28,7 @@
 		},
 		"publisher": "Aman Khanna (nekename)",
 		"shortDescription": "Use stream controllers",
-		"longDescription": "OpenDeck is a desktop application for using stream controller devices like the Elgato Stream Deck. OpenDeck supports plugins made for the original Stream Deck SDK, allowing many plugins made for the Elgato software ecosystem to be used.",
+		"longDescription": "LeanDeck is a desktop application for using stream controller devices like the Elgato Stream Deck. OpenDeck supports plugins made for the original Stream Deck SDK, allowing many plugins made for the Elgato software ecosystem to be used.",
 		"category": "Productivity",
 		"icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
 		"macOS": {
@@ -36,8 +36,8 @@
 			"signingIdentity": "-"
 		}
 	},
-	"productName": "OpenDeck",
-	"mainBinaryName": "opendeck",
+	"productName": "LeanDeck",
+	"mainBinaryName": "leandeck",
 	"identifier": "opendeck",
 	"plugins": {
 		"deep-link": {
@@ -49,7 +49,7 @@
 	"app": {
 		"windows": [
 			{
-				"title": "OpenDeck",
+				"title": "LeanDeck",
 				"fullscreen": false,
 				"resizable": true,
 				"width": 800,

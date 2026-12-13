@@ -182,16 +182,10 @@ If you have already donated, thank you so much for your support!"#,
 				_ => {}
 			}
 
-			use tauri_plugin_aptabase::{Builder, EventTracker, InitOptions};
-			app.handle().plugin(
-				Builder::new(if settings.value.statistics { "A-SH-3841489320" } else { "" })
-					.with_options(InitOptions {
-						host: Some("https://aptabase.amankhanna.me".to_owned()),
-						flush_interval: None,
-					})
-					.build(),
-			)?;
-			let _ = app.track_event("app_started", None);
+			// Telemetry removed in LeanDeck: no network calls unless a plugin makes them.
+			// Original OpenDeck sent anonymous usage data to aptabase.amankhanna.me
+			// when `settings.value.statistics` was true. LeanDeck never does.
+			let _ = &settings;
 
 			tokio::spawn(async {
 				loop {
@@ -389,7 +383,7 @@ If you have already donated, thank you so much for your support!"#,
 		Err(error) => panic!("failed to build Tauri application: {}", error),
 	};
 
-	app.run(|app, event| {
+	app.run(|_app, event| {
 		if let tauri::RunEvent::Exit = event {
 			futures::executor::block_on(async {
 				let device_ids = shared::DEVICES.iter().filter(|entry| !entry.id.starts_with("sd-")).map(|entry| entry.id.clone()).collect::<Vec<_>>();
@@ -411,8 +405,6 @@ If you have already donated, thank you so much for your support!"#,
 			}
 
 			tokio::spawn(elgato::reset_devices());
-			use tauri_plugin_aptabase::EventTracker;
-			app.flush_events_blocking();
 		}
 	});
 }
