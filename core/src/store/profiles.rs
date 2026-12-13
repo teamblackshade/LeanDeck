@@ -61,10 +61,17 @@ impl ProfileStores {
 				if instance.action.uuid.starts_with("com.elgato.streamdeck.") {
 					return true;
 				}
-				// 第三方插件：目录存在才算有效
-				plugins_dir.join(&instance.action.plugin).exists()
-					&& (!registered.contains(&instance.action.plugin)
-						|| actions.iter().any(|v| v.uuid == instance.action.uuid))
+				// 第三方插件：目录存在才算有效。
+				// 注意 Elgato 的 plugin id 不带 `.sdPlugin` 后缀，而磁盘目录带，
+				// 两种写法都要认。
+				let id = instance.action.plugin.as_str();
+				let dir = plugins_dir.join(id);
+				let dir_with_suffix = plugins_dir.join(format!("{id}.sdPlugin"));
+				if !dir.exists() && !dir_with_suffix.exists() {
+					return false;
+				}
+				// 已注册的插件要确认这个 action 还在它的清单里（插件可能升级删了动作）
+				!registered.contains(&id.to_owned()) || actions.iter().any(|v| v.uuid == instance.action.uuid)
 			};
 			for slot in store.value.keys.iter_mut().chain(store.value.sliders.iter_mut()).chain(store.value.infobars.iter_mut()) {
 				if let Some(instance) = slot {
