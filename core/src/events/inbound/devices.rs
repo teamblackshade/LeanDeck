@@ -44,8 +44,25 @@ pub async fn register_device(uuid: &str, mut event: PayloadEvent<crate::shared::
 				.collect::<Vec<_>>()
 		};
 
-		for instance in &instances {
-			let _ = crate::events::outbound::will_appear::will_appear(instance).await;
+		log::info!(
+			"设备 {} 有 {} 个实例，开始发 willAppear",
+			event.payload.id,
+			instances.len()
+		);
+		for (i, instance) in instances.iter().enumerate() {
+			log::info!(
+				"willAppear {i}/{} → {} {}",
+				instances.len(),
+				instance.action.plugin,
+				instance.action.uuid
+			);
+			if let Err(error) = crate::events::outbound::will_appear::will_appear(instance).await {
+				log::warn!(
+					"willAppear 失败 ({} {}): {error}",
+					instance.action.plugin,
+					instance.action.uuid
+				);
+			}
 		}
 
 		// 关键：把 profile 渲染到硬件。

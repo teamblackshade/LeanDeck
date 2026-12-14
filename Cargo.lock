@@ -2496,6 +2496,7 @@ version = "2.14.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "eframe",
  "egui",
  "egui_extras",

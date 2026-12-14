@@ -3,6 +3,10 @@
 //! 零 webview：没有 WebView2、没有 Chromium 子进程、没有渲染器池。
 //! 空闲时不重绘，后台内存由有界事件队列保证不会无限增长。
 
+// 这是 GUI 程序，不是控制台程序。没有这一行 Windows 会给每个进程
+// 配一个 cmd 窗口（PE Subsystem = 3），启动时一闪而过很碍眼。
+#![windows_subsystem = "windows"]
+
 mod app;
 mod editor;
 mod schema_form;
@@ -92,22 +96,65 @@ fn log_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./opendeck/logs"))
 }
 
+/// 文件日志。
+///
+/// 这个程序是 `windows_subsystem = "windows"`，没有控制台，`eprintln!` 的
+/// 输出会直接丢掉。所以写到 `logs/leandeck.log`，排障时看这个文件。
+///
+/// 有 8 MB 上限：超过就滚动一次（`.1`），避免长期运行把盘写满。
 fn init_logging() {
-    struct SimpleLogger;
+    use std::io::Write;
+    use std::sync::Mutex;
 
-    impl log::Log for SimpleLogger {
+    struct FileLogger {
+        file: Mutex<Option<std::fs::File>>,
+    }
+
+    impl log::Log for FileLogger {
         fn enabled(&self, meta: &log::Metadata) -> bool {
-            meta.level() <= log::Level::Debug
+            meta.level() <= log::Level::Info
         }
+
         fn log(&self, record: &log::Record) {
-            if self.enabled(record.metadata()) {
-                eprintln!("[{}] {}", record.level(), record.args());
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            if let Ok(mut guard) = self.file.lock() {
+                if let Some(file) = guard.as_mut() {
+                    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                    let _ = writeln!(file, "[{now}] [{}] {}", record.level(), record.args());
+                    let _ = file.flush();
+                }
             }
         }
+
         fn flush(&self) {}
     }
 
-    static LOGGER: SimpleLogger = SimpleLogger;
-    let _ = log::set_logger(&LOGGER);
+    const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+    let dir = log_dir();
+    std::fs::create_dir_all(&dir).ok();
+    let path = dir.join("leandeck.log");
+
+    // 超过上限就滚动
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = std::fs::rename(&path, dir.join("leandeck.log.1"));
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok();
+
+    static LOGGER: std::sync::OnceLock<FileLogger> = std::sync::OnceLock::new();
+    let logger = LOGGER.get_or_init(|| FileLogger {
+        file: Mutex::new(file),
+    });
+
+    let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Info);
 }

@@ -12,9 +12,15 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, RwLock};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-type Sockets = LazyLock<Mutex<HashMap<String, SplitSink<WebSocketStream<TcpStream>, Message>>>>;
-static PLUGIN_SOCKETS: Sockets = LazyLock::new(|| Mutex::new(HashMap::new()));
-static PROPERTY_INSPECTOR_SOCKETS: Sockets = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 插件 socket：每个 sink 有自己的锁，避免一个慢插件阻塞其他插件。
+type PluginSink = std::sync::Arc<tokio::sync::Mutex<SplitSink<WebSocketStream<TcpStream>, Message>>>;
+type PluginSockets = LazyLock<Mutex<HashMap<String, PluginSink>>>;
+
+/// Property Inspector socket：保持原来的直接持有，PI 流量低不值得拆锁。
+type PiSockets = LazyLock<Mutex<HashMap<String, SplitSink<WebSocketStream<TcpStream>, Message>>>>;
+
+static PLUGIN_SOCKETS: PluginSockets = LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROPERTY_INSPECTOR_SOCKETS: PiSockets = LazyLock::new(|| Mutex::new(HashMap::new()));
 static PLUGIN_QUEUES: LazyLock<RwLock<HashMap<String, Vec<Message>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 static PROPERTY_INSPECTOR_QUEUES: LazyLock<RwLock<HashMap<String, Vec<Message>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -31,14 +37,24 @@ pub async fn register_plugin(event: RegisterEvent, stream: WebSocketStream<TcpSt
 				log::error!("Plugin {} is already registered; ignoring duplicate registration", uuid);
 				return;
 			}
-			log::debug!("Registered plugin {}", uuid);
-			if let Some(queue) = PLUGIN_QUEUES.read().await.get(&uuid) {
+			log::debug!("插件已注册: {uuid}");
+			// 投递积压的事件。
+			//
+			// 设备连接通常早于插件注册完成，这期间的 willAppear 全在队列里。
+			// 队列必须**取出并清空**：否则同一个事件会在插件每次重连时重放
+			// （上游 #540 修的正是这个）。
+			let pending = PLUGIN_QUEUES.write().await.remove(&uuid);
+			if let Some(queue) = pending {
+				log::debug!("向 {uuid} 补发 {} 条积压事件", queue.len());
 				for message in queue {
-					let _ = read.feed(message.clone()).await;
+					let _ = read.feed(message).await;
 				}
 				let _ = read.flush().await;
 			}
-			PLUGIN_SOCKETS.lock().await.insert(uuid.clone(), read);
+			PLUGIN_SOCKETS
+				.lock()
+				.await
+				.insert(uuid.clone(), std::sync::Arc::new(tokio::sync::Mutex::new(read)));
 			tokio::spawn(async move {
 				let uuid = uuid;
 				write.for_each(|event| inbound::process_incoming_message(event, &uuid, false)).await;

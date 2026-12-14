@@ -38,8 +38,12 @@ pub async fn list_plugins(_app: &dyn crate::UiSink) -> Result<Vec<PluginInfo>, E
 		};
 		let metadata = fs::metadata(&path).await.unwrap();
 		if metadata.is_dir() {
-			let id = path.file_name().unwrap().to_str().unwrap().to_owned();
-			let Ok(manifest) = crate::plugin::manifest::read_manifest(&path) else {
+			// 与 initialise_plugin 保持一致：id 不带 .sdPlugin 后缀
+			let id = path
+				.file_name()
+				.and_then(|n| n.to_str())
+				.map(|n| n.strip_suffix(".sdPlugin").unwrap_or(n).to_owned())
+				.unwrap_or_default();			let Ok(manifest) = crate::plugin::manifest::read_manifest(&path) else {
 				continue;
 			};
 			plugins.push(PluginInfo {
@@ -167,12 +171,26 @@ pub async fn show_settings_interface(plugin: String) -> Result<(), Error> {
 ///
 /// 内置插件在只读目录里，用户装的在配置目录里；两者都查。
 pub fn plugin_dir(uuid: &str) -> Option<std::path::PathBuf> {
-	let user = crate::shared::config_dir().join("plugins").join(uuid);
-	if user.is_dir() {
-		return Some(user);
+	// 调用方可能传 `com.x.y` 或 `com.x.y.sdPlugin`，两种都试。
+	let with_suffix = if uuid.ends_with(".sdPlugin") {
+		uuid.to_owned()
+	} else {
+		format!("{uuid}.sdPlugin")
+	};
+
+	for candidate in [uuid, with_suffix.as_str()] {
+		let user = crate::shared::config_dir().join("plugins").join(candidate);
+		if user.is_dir() {
+			return Some(user);
+		}
+		if let Some(builtin_root) = crate::shared::builtin_plugins_dir() {
+			let builtin = builtin_root.join(candidate);
+			if builtin.is_dir() {
+				return Some(builtin);
+			}
+		}
 	}
-	let builtin = crate::shared::builtin_plugins_dir()?.join(uuid);
-	builtin.is_dir().then_some(builtin)
+	None
 }
 
 /// 列出所有插件（含内置），供 GUI 侧边栏使用。

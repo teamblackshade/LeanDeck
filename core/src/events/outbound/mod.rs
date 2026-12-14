@@ -55,18 +55,31 @@ impl GenericInstancePayload {
 }
 
 async fn send_to_plugin(plugin: &str, data: &impl Serialize) -> Result<(), anyhow::Error> {
-	let message = tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(data)?.into());
-	let mut sockets = super::PLUGIN_SOCKETS.lock().await;
+	let json = serde_json::to_string(data)?;
+	if plugin.contains("media-keys") {
+		log::info!("send_to_plugin → {plugin}: {}", &json[..json.len().min(150)]);
+	}
+	let message = tokio_tungstenite::tungstenite::Message::Text(json.into());
 
-	if let Some(socket) = sockets.get_mut(plugin) {
-		socket.send(message).await?;
+	// 先克隆出这个插件的 socket 句柄，然后**释放全局锁**再发送。
+	//
+	// 每个插件的 sink 有自己的 Mutex，所以慢插件只会阻塞它自己的消息，
+	// 不会拖住其他插件。之前持有全局锁跨 await，一个慢插件会把 32 个键的
+	// willAppear 全堵住。
+	let socket = super::PLUGIN_SOCKETS.lock().await.get(plugin).cloned();
+
+	if let Some(socket) = socket {
+		let mut guard = socket.lock().await;
+		guard.send(message).await?;
+		// `send` 在某些实现里只写缓冲，必须显式 flush 才会真正发到对端。
+		guard.flush().await?;
 	} else {
-		let mut queues = super::PLUGIN_QUEUES.write().await;
-		if queues.contains_key(plugin) {
-			queues.get_mut(plugin).unwrap().push(message);
-		} else {
-			queues.insert(plugin.to_owned(), vec![message]);
-		}
+		super::PLUGIN_QUEUES
+			.write()
+			.await
+			.entry(plugin.to_owned())
+			.or_default()
+			.push(message);
 	}
 
 	Ok(())

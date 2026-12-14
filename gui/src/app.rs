@@ -127,7 +127,8 @@ impl LeanDeckApp {
 
     // ─────────────────────────── 数据加载 ───────────────────────────
 
-    fn reload_all(&mut self) {
+    /// 只重读设备列表（比 reload_all 轻，设备增删时用）。
+    fn reload_devices(&mut self) {
         let rt = crate::rt().clone();
         self.devices = rt.block_on(async {
             leandeck_core::events::frontend::get_devices()
@@ -138,9 +139,22 @@ impl LeanDeckApp {
         });
         self.devices.sort_by(|a, b| a.id.cmp(&b.id));
 
-        if self.selected_device.is_none() {
+        // 之前选中的设备没了就重新选一个
+        let still_there = self
+            .selected_device
+            .as_ref()
+            .is_some_and(|id| self.devices.iter().any(|d| &d.id == id));
+        if !still_there {
             self.selected_device = self.devices.first().map(|d| d.id.clone());
+            self.selected_slot = None;
+            self.editor = None;
         }
+    }
+
+    fn reload_all(&mut self) {
+        self.reload_devices();
+
+        let rt = crate::rt().clone();
 
         self.categories = rt.block_on(async {
             let mut v = leandeck_core::events::frontend::get_categories()
@@ -222,6 +236,9 @@ impl LeanDeckApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev.name.as_str() {
                 "devices" => {
+                    // 设备插入/移除：必须重新读设备列表，否则 UI 会一直显示
+                    // 「没有检测到设备」——reload_profiles 只重读 profile，不动设备。
+                    self.reload_devices();
                     dirty = true;
                     reload_profiles = true;
                 }
@@ -1224,6 +1241,18 @@ impl eframe::App for LeanDeckApp {
         // 设备页可见且窗口聚焦时，1 秒刷一次键面快照（内存克隆，无 I/O）。
         if self.tab == Tab::Devices && focused {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+
+        // 没检测到设备时每 2 秒重试一次。
+        //
+        // core 的设备轮询是独立的 tokio 任务，UI 启动时它可能还没跑完第一轮，
+        // 那样 UI 会一直停在「没有检测到设备」——即使设备随后连上了。
+        if self.devices.is_empty() {
+            self.reload_devices();
+            if !self.devices.is_empty() {
+                self.reload_profiles();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
     }
 }

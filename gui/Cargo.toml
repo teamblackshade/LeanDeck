@@ -26,6 +26,7 @@ egui_extras = { version = "0.32", features = ["image"] }
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde_json = "1"
 log = "0.4"
+chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 base64 = "0.22"
 open = "5.3"

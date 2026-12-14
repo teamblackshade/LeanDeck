@@ -81,7 +81,17 @@ pub type SpawnRequest = Box<dyn FnOnce() -> Result<(String, PluginChildType, Com
 
 /// Initialise a plugin from a given directory.
 pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<SpawnRequest>) -> anyhow::Result<()> {
-	let plugin_uuid = path.file_name().unwrap().to_str().unwrap().to_owned();
+	// 插件 id 一律**不带** `.sdPlugin` 后缀。
+	//
+	// 目录名带后缀（`com.teamblackshade.media-keys.sdPlugin`），但 profile 里
+	// 存的动作 plugin 字段、插件自己注册时用的 UUID、以及 Elgato 的约定都是
+	// 不带后缀的形式。这里统一去掉，否则所有事件（willAppear / keyDown /
+	// setImage）都会因为 id 对不上而发不到插件。
+	let plugin_uuid = path
+		.file_name()
+		.and_then(|n| n.to_str())
+		.map(|n| n.strip_suffix(".sdPlugin").unwrap_or(n).to_owned())
+		.ok_or_else(|| anyhow::anyhow!("插件目录名非法: {}", path.display()))?;
 	let plugin_uuid_2 = plugin_uuid.clone();
 
 	let mut manifest = manifest::read_manifest(&path)?;
