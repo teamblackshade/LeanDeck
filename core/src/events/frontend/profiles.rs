@@ -184,19 +184,21 @@ pub async fn back_to_parent_profile(device: String) -> Result<(), Error> {
 	}
 }
 
-/// 翻页。LeanDeck 的 profile 是独立文件，没有「页」的概念，
-/// 这里映射成按名字顺序切到上/下一个 profile，保证按键不会失效。
+/// 翻页。
+///
+/// Elgato 里一个 profile 目录下有多页，`Pages.Pages` 给出翻页次序。
+/// 迁移后每页是独立 profile 文件，页组记录在 `DeviceConfig.page_groups`，
+/// 这里只在同组内翻，不会串到别的 profile 或文件夹子页。
 pub async fn switch_page(device: String, direction: i32) -> Result<(), Error> {
-	let mut profiles = get_device_profiles(&device)?;
+	let (profiles, current) = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		let current = stores.get_selected_profile(&device)?;
+		(stores.page_order(&device, &current)?, current)
+	};
+
 	if profiles.len() < 2 {
 		return Ok(());
 	}
-	profiles.sort();
-
-	let current = {
-		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
-		stores.get_selected_profile(&device)?
-	};
 
 	let idx = profiles.iter().position(|p| *p == current).unwrap_or(0);
 	let next = if direction >= 0 {

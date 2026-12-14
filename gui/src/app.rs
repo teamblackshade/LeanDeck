@@ -1011,6 +1011,7 @@ impl LeanDeckApp {
         let mut total_images = 0usize;
         let mut created = Vec::new();
         let mut current: Option<String> = None;
+        let mut page_groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         let mut warnings: Vec<String> = Vec::new();
 
         for (_name, path) in &profiles {
@@ -1024,6 +1025,9 @@ impl LeanDeckApp {
                     total_keys += report.keys_migrated;
                     total_images += report.images_copied;
                     created.extend(report.profiles);
+                    for page in &report.pages {
+                        page_groups.insert(page.clone(), report.pages.clone());
+                    }
                     if let Some(c) = report.current_profile {
                         current = Some(c);
                     }
@@ -1033,7 +1037,15 @@ impl LeanDeckApp {
             }
         }
 
-        // 切到迁移后的当前页
+        // 写入页分组，再切到迁移后的当前页
+        let rt_pages = crate::rt().clone();
+        let _ = rt_pages.block_on(async {
+            leandeck_core::store::profiles::DEVICE_STORES
+                .write()
+                .await
+                .set_page_groups(&device.id, page_groups)
+        });
+
         if let Some(target) = current.clone() {
             let rt = crate::rt().clone();
             let _ = rt.block_on(async {

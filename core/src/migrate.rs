@@ -141,6 +141,11 @@ struct V3State {
 #[derive(Debug, Default)]
 pub struct MigrationReport {
 	pub profiles: Vec<String>,
+	/// 该 Elgato profile 的「页」顺序（只含 manifest 声明的页）。
+	///
+	/// 调用方应把 `(组内任一页 → 整组)` 写进 `DeviceConfig.page_groups`，
+	/// 这样 `page.next` 只在同一组内翻。
+	pub pages: Vec<String>,
 	/// Elgato 里当时选中的那一页对应的 profile 名。
 	pub current_profile: Option<String>,
 	pub keys_migrated: usize,
@@ -362,6 +367,12 @@ pub fn migrate_profile(
 		write_profile(device, &profile_name, &profile)?;
 		emitted += 1;
 		report.profiles.push(profile_name.clone());
+
+		// 只有 manifest 里声明的页才算「翻页顺序」的一员。
+		// 子文件夹（Apps / Emojis …）靠 openchild 动作进入，不参与 page.next。
+		if is_declared_page {
+			report.pages.push(profile_name.clone());
+		}
 
 		// 记录哪一页是 Elgato 的当前页（调用方据此设默认选中）
 		if page_id.to_lowercase() == current_page {

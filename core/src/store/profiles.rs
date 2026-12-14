@@ -210,6 +210,13 @@ impl ProfileStores {
 #[derive(Serialize, Deserialize)]
 pub struct DeviceConfig {
 	pub selected_profile: String,
+	/// Elgato 的「页」分组。
+	///
+	/// Elgato 里一个 profile 目录下有多页，`Pages.Pages` 给出翻页次序。
+	/// 迁移后每一页是一个独立 profile 文件，所以这里记「页 → 同组页列表」，
+	/// `page.next` 才能只在同组内翻，不会串到别的 profile 或文件夹子页。
+	#[serde(default)]
+	pub page_groups: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl super::NotProfile for DeviceConfig {}
@@ -223,6 +230,7 @@ impl DeviceStores {
 		if !self.stores.contains_key(device) {
 			let default = DeviceConfig {
 				selected_profile: "Default".to_owned(),
+				page_groups: Default::default(),
 			};
 
 			let store = Store::new(device, &config_dir().join("profiles"), default).context(format!("Failed to create store for device config {}", device))?;
@@ -242,7 +250,10 @@ impl DeviceStores {
 			store.value.selected_profile = id;
 			store.save()?;
 		} else {
-			let default = DeviceConfig { selected_profile: id };
+			let default = DeviceConfig {
+				selected_profile: id,
+				page_groups: Default::default(),
+			};
 
 			let store = Store::new(device, &config_dir().join("profiles"), default).context(format!("Failed to create store for device config {}", device))?;
 			store.save()?;
@@ -250,6 +261,40 @@ impl DeviceStores {
 			self.stores.insert(device.to_owned(), store);
 		}
 		Ok(())
+	}
+
+	/// 记录页分组（迁移时写入）。
+	pub fn set_page_groups(&mut self, device: &str, groups: std::collections::HashMap<String, Vec<String>>) -> Result<(), anyhow::Error> {
+		let mut store = match self.stores.remove(device) {
+			Some(store) => store,
+			None => {
+				let default = DeviceConfig {
+					selected_profile: "Default".to_owned(),
+					page_groups: Default::default(),
+				};
+				Store::new(device, &config_dir().join("profiles"), default).context(format!("Failed to create store for device config {}", device))?
+			}
+		};
+
+		store.value.page_groups = groups;
+		store.save()?;
+		self.stores.insert(device.to_owned(), store);
+		Ok(())
+	}
+
+	/// 取某个 profile 所在页组的翻页顺序；没有记录时退回「磁盘上所有 profile」。
+	pub fn page_order(&mut self, device: &str, current: &str) -> Result<Vec<String>, anyhow::Error> {
+		let _ = self.get_selected_profile(device)?;
+		if let Some(pages) = self
+			.stores
+			.get(device)
+			.and_then(|s| s.value.page_groups.get(current))
+			.filter(|p| p.len() > 1)
+		{
+			return Ok(pages.clone());
+		}
+
+		Ok(get_device_profiles(device)?)
 	}
 }
 

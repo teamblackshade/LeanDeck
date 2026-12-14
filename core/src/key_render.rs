@@ -49,20 +49,23 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
             .and_then(|bytes| image::load_from_memory(&bytes).ok())
     };
 
-    // 既没有背景也没有图：如果还有标题文字，仍然要渲染；
-    // 三者都没有才算「空键」，交给调用方清空。
-    let title = if state.show {
-        state
-            .text_override
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&state.text)
-    } else {
-        ""
-    };
+    // 标题文字。
+    //
+    // Elgato 的 `show` 语义是「有图标时是否叠加标题」。迁移过来的内置动作
+    // （openapp / hotkey / openchild …）在官方数据里只有 `Title`，图标由
+    // Elgato 程序自带的资源提供，我们没有那份资源，所以这些键 `show=false`
+    // 且没有图。此时若还遵守 `show` 就会得到纯黑键——用户完全认不出按键。
+    // 因此：只有在「确实有图或背景色」时才尊重 `show`，否则退回显示标题。
+    let title = state
+        .text_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&state.text);
     let has_title = !title.trim().is_empty();
 
-    if picture.is_none() && !has_background && !has_title {
+    let draw_title = has_title && (state.show || (picture.is_none() && !has_background));
+
+    if picture.is_none() && !has_background && !draw_title {
         return None;
     }
 
@@ -79,7 +82,7 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
     }
 
     // 3) 标题
-    if has_title {
+    if draw_title {
         let colour = render::parse_colour(&state.colour).unwrap_or(Rgba([255, 255, 255, 255]));
         let stroke = render::parse_colour(&state.stroke_colour).unwrap_or(Rgba([0, 0, 0, 255]));
 
@@ -202,5 +205,45 @@ mod tests {
         let inst = instance_with(state);
         let uri = render_instance(&inst).expect("有文字就该出图");
         assert!(uri.starts_with("data:image/jpeg;base64,"));
+    }
+
+    /// `show: false` + 无图无背景 + 有文字 → 仍要渲染标题。
+    ///
+    /// 迁移过来的 Elgato 内置动作（openapp / hotkey …）就是这种：
+    /// 官方数据里只有 `Title`，图标由 Elgato 自带资源提供，我们没有。
+    /// 如果遵守 `show` 就会得到纯黑键，用户完全认不出按键。
+    #[test]
+    fn hidden_title_still_renders_without_picture() {
+        let state = ActionState {
+            show: false,
+            text: "Magpie".to_owned(),
+            colour: "#ffffff".to_owned(),
+            size: crate::shared::FontSize(12),
+            ..Default::default()
+        };
+        let inst = instance_with(state);
+        let uri = render_instance(&inst).expect("无图无背景时标题要顶上");
+        assert!(uri.starts_with("data:image/jpeg;base64,"));
+    }
+
+    /// `show: false` 但有背景色 → 只画背景，不画标题（尊重 show）。
+    #[test]
+    fn hidden_title_is_respected_when_background_exists() {
+        let with_title = ActionState {
+            show: false,
+            text: "Magpie".to_owned(),
+            colour: "#ffffff".to_owned(),
+            background_colour: "#1e88e5".to_owned(),
+            size: crate::shared::FontSize(12),
+            ..Default::default()
+        };
+        let without_title = ActionState {
+            text: String::new(),
+            ..with_title.clone()
+        };
+
+        let a = render_instance(&instance_with(with_title)).expect("有背景色就该出图");
+        let b = render_instance(&instance_with(without_title)).expect("有背景色就该出图");
+        assert_eq!(a, b, "show=false 时不应该画标题");
     }
 }

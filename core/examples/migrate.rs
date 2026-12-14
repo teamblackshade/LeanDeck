@@ -58,6 +58,8 @@ fn main() {
     let (columns, rows) = (8u8, 4u8);
     let mut total_keys = 0;
     let mut total_images = 0;
+    let mut page_groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut current_profile: Option<String> = None;
 
     for (name, path) in &profiles {
         println!("迁移 {name} …");
@@ -69,13 +71,38 @@ fn main() {
                 }
                 total_keys += report.keys_migrated;
                 total_images += report.images_copied;
+
+                // 同一组内每一页都指向整组，翻页时任意一页都能找到同组邻居。
+                for page in &report.pages {
+                    page_groups.insert(page.clone(), report.pages.clone());
+                }
+                if current_profile.is_none() {
+                    current_profile = report.current_profile.clone();
+                }
             }
             Err(error) => println!("  失败: {error}"),
         }
     }
 
+    // 写入页分组 + 默认选中页，翻页才能按 Elgato 原顺序走。
+    if let Ok(runtime) = tokio::runtime::Runtime::new() {
+        runtime.block_on(async {
+            let mut stores = leandeck_core::store::profiles::DEVICE_STORES.write().await;
+            let _ = stores.set_page_groups(&device, page_groups.clone());
+            if let Some(current) = current_profile {
+                let _ = stores.set_selected_profile(&device, current);
+            }
+        });
+    }
+
     println!();
     println!("完成：共 {total_keys} 个按键、{total_images} 张图");
+    let mut groups: Vec<_> = page_groups.into_values().collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    groups.dedup();
+    for group in groups {
+        println!("页组：{}", group.join(" → "));
+    }
     println!(
         "profile 目录: {}",
         PathBuf::from(leandeck_core::shared::config_dir())

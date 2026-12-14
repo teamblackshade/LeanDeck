@@ -56,9 +56,6 @@ impl GenericInstancePayload {
 
 async fn send_to_plugin(plugin: &str, data: &impl Serialize) -> Result<(), anyhow::Error> {
 	let json = serde_json::to_string(data)?;
-	if plugin.contains("media-keys") {
-		log::info!("send_to_plugin → {plugin}: {}", &json[..json.len().min(150)]);
-	}
 	let message = tokio_tungstenite::tungstenite::Message::Text(json.into());
 
 	// 先克隆出这个插件的 socket 句柄，然后**释放全局锁**再发送。
@@ -94,7 +91,12 @@ async fn send_to_all_plugins(data: &impl Serialize) -> Result<(), anyhow::Error>
 		};
 		let metadata = tokio::fs::metadata(&path).await?;
 		if metadata.is_dir() {
-			let _ = send_to_plugin(entry.file_name().to_str().unwrap(), data).await;
+			// 目录名带 `.sdPlugin` 后缀，但插件注册时用的是去掉后缀的 UUID。
+			// 直接拿目录名当 key 会让所有广播事件进死队列。
+			let dir = entry.file_name();
+			let name = dir.to_str().unwrap_or_default();
+			let uuid = name.strip_suffix(".sdPlugin").unwrap_or(name);
+			let _ = send_to_plugin(uuid, data).await;
 		}
 	}
 	Ok(())

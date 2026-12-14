@@ -49,13 +49,7 @@ pub async fn register_device(uuid: &str, mut event: PayloadEvent<crate::shared::
 			event.payload.id,
 			instances.len()
 		);
-		for (i, instance) in instances.iter().enumerate() {
-			log::info!(
-				"willAppear {i}/{} → {} {}",
-				instances.len(),
-				instance.action.plugin,
-				instance.action.uuid
-			);
+		for instance in instances.iter() {
 			if let Err(error) = crate::events::outbound::will_appear::will_appear(instance).await {
 				log::warn!(
 					"willAppear 失败 ({} {}): {error}",
