@@ -49,6 +49,10 @@ psp = { git = "https://github.com/pewsheen/psp", rev = "d2936425122e26822a2c126e
 # 内置动作：热键模拟 / 打开网址 / 启动程序
 enigo = { version = "0.5", default-features = false }
 
+# 键面渲染：文字光栅化（零 webview，纯 Rust）
+ab_glyph = "0.2"
+memmap2 = "0.9"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

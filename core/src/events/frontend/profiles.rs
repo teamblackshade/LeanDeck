@@ -72,6 +72,11 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	store.save()?;
 
 	locks.device_stores.set_selected_profile(&device, id)?;
+	drop(locks);
+
+	// 切换 profile 后必须重新渲染，否则设备会停在上一个 profile 的画面上。
+	// 上游 issue #518 描述的就是这个症状（切太快时设备全黑）。
+	crate::renderer::render_profile(&device).await.ok();
 
 	Ok(())
 }

@@ -25,19 +25,35 @@ pub async fn register_device(uuid: &str, mut event: PayloadEvent<crate::shared::
 		let _ = crate::device_sleep::apply_initial_device_sleep(&event.payload.id).await;
 		crate::events::frontend::update_devices().await;
 
-		let mut locks = crate::store::profiles::acquire_locks_mut().await;
-		let selected_profile = locks.device_stores.get_selected_profile(&event.payload.id)?;
-		let profile = locks.profile_stores.get_profile_store(&DEVICES.get(&event.payload.id).unwrap(), &selected_profile)?;
-		for instance in profile
-			.value
-			.keys
-			.iter()
-			.flatten()
-			.chain(profile.value.sliders.iter().flatten())
-			.chain(profile.value.infobars.iter().flatten())
-		{
+		// 收集要发 willAppear 的实例，然后立刻释放锁。
+		//
+		// 之前这里持有写锁一直到函数结束，导致后面的 render_profile 再次申请
+		// 同一把锁而死锁——设备连接后会卡死，永远渲染不完。
+		let instances = {
+			let mut locks = crate::store::profiles::acquire_locks_mut().await;
+			let selected_profile = locks.device_stores.get_selected_profile(&event.payload.id)?;
+			let profile = locks.profile_stores.get_profile_store(&DEVICES.get(&event.payload.id).unwrap(), &selected_profile)?;
+			profile
+				.value
+				.keys
+				.iter()
+				.flatten()
+				.chain(profile.value.sliders.iter().flatten())
+				.chain(profile.value.infobars.iter().flatten())
+				.cloned()
+				.collect::<Vec<_>>()
+		};
+
+		for instance in &instances {
 			let _ = crate::events::outbound::will_appear::will_appear(instance).await;
 		}
+
+		// 关键：把 profile 渲染到硬件。
+		//
+		// 插件会在收到 willAppear 后回 setImage，但内置动作（Elgato 编译进
+		// exe 的那些）没有插件，永远不会回图；而且插件回图有延迟。
+		// 这里主动渲染一遍，设备立刻就有内容。
+		crate::renderer::render_profile(&event.payload.id).await.ok();
 
 		Ok(())
 	} else {

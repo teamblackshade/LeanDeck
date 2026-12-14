@@ -97,7 +97,7 @@ fn init_logging() {
 
     impl log::Log for SimpleLogger {
         fn enabled(&self, meta: &log::Metadata) -> bool {
-            meta.level() <= log::Level::Info
+            meta.level() <= log::Level::Debug
         }
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata()) {

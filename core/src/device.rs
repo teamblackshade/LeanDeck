@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use base64::Engine as _;
 use elgato_streamdeck::{
 	AsyncStreamDeck, DeviceStateUpdate,
 	images::{ImageRect, convert_image_with_format_async},
@@ -37,8 +36,9 @@ pub async fn update_image(context: &crate::shared::Context, image: Option<&str>)
 		let is_touch_point = context.controller == "Keypad" && context.position >= key_count;
 
 		if let Some(image) = image {
-			let data = image.split_once(',').unwrap().1;
-			let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+			// 图片源有两种形态：插件发来的 `data:` URI，或迁移 profile 里
+			// 存的文件路径。统一解析成字节，避免路径被当成 base64 解。
+			let bytes = crate::image_source::resolve_image_bytes(image)?;
 			if context.controller == "Encoder" {
 				let mut img = generate_encoder_image(context, &bytes).await?;
 				let Some(format) = device.kind().lcd_image_format() else {

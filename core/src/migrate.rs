@@ -273,7 +273,19 @@ pub fn migrate_profile(
 		.map(|p| p.current.to_lowercase())
 		.unwrap_or_default();
 
-	for (index, page_id) in page_ids.iter().enumerate() {
+	// 扫一遍所有页，建「子文件夹 UUID → 文件夹标题」映射。
+	//
+	// Elgato 的「Create Folder」动作 settings 里存着目标页的 ProfileUUID，
+	// 动作的标题就是文件夹名（Apps / Emojis / Links …）。有了这张表，
+	// 子文件夹迁移后就有语义化的名字。
+	let folder_titles = collect_folder_titles(&pages_dir);
+
+	// 已成功写出的 profile 数，用于生成连续序号。
+	let mut emitted = 0usize;
+
+	// index 用于命名序号，mitted 是真正写出去的页数（跳过空页后会小于 index）。
+	// 这样命名连续，不会出现 Comic 1、Comic 3 这种跳号。
+	for page_id in page_ids.iter() {
 		let page_path = pages_dir.join(page_id).join("manifest.json");
 		if !page_path.is_file() {
 			report
@@ -301,15 +313,43 @@ pub fn migrate_profile(
 			}
 		};
 
-		// profile 名：第一页用原名，后续页加序号（Elgato 的「页」在这里
-		// 变成独立 profile，用户可以像切换 profile 一样切换）
-		let profile_name = if index == 0 {
-			base_name.clone()
+		// profile 名：
+		//
+		// - manifest 里声明的「页」→ 原名 / 原名 + 序号
+		// - 子文件夹页（不在 Pages 里）→ 用指向它的文件夹动作标题命名，
+		//   这样迁移后叫「Apps」「Emojis」，而不是无意义的「Default Profile 3」
+		let is_declared_page = manifest
+			.pages
+			.as_ref()
+			.map(|p| p.pages.iter().any(|id| id.eq_ignore_ascii_case(page_id)))
+			.unwrap_or(false);
+
+		let profile_name = if is_declared_page {
+			if emitted == 0 {
+				base_name.clone()
+			} else {
+				format!("{base_name} {emitted}")
+			}
 		} else {
-			format!("{base_name} {index}")
+			folder_titles
+				.get(&page_id.to_lowercase())
+				.cloned()
+				.unwrap_or_else(|| format!("{base_name} {emitted}"))
 		};
 
 		let mut profile = build_profile(&page, page_id, &profile_name, device, columns, rows, &mut report)?;
+
+		// 完全空的页（Elgato 会留下这种残留页，Actions 为 null）不值得迁移，
+		// 迁过来只会变成一堆没名字的空 profile 干扰用户。
+		let is_empty = profile.keys.iter().all(|k| k.is_none())
+			&& profile.sliders.iter().all(|s| s.is_none())
+			&& profile.infobars.iter().all(|i| i.is_none());
+		if is_empty {
+			report
+				.warnings
+				.push(format!("页 {page_id} 是空的，已跳过"));
+			continue;
+		}
 
 		// 图片：从 Elgato 的页目录复制到 LeanDeck 的 images 目录
 		let elgato_images = elgato_profile.join("Profiles").join(page_id).join("Images");
@@ -320,6 +360,7 @@ pub fn migrate_profile(
 
 		// 写 profile 文件
 		write_profile(device, &profile_name, &profile)?;
+		emitted += 1;
 		report.profiles.push(profile_name.clone());
 
 		// 记录哪一页是 Elgato 的当前页（调用方据此设默认选中）
@@ -329,6 +370,78 @@ pub fn migrate_profile(
 	}
 
 	Ok(report)
+}
+
+/// 扫所有页，找出「打开子文件夹」的动作，建立 目标页 UUID → 文件夹标题 的映射。
+///
+/// Elgato 的文件夹动作是 `com.elgato.streamdeck.profile.openchild`，
+/// `settings.ProfileUUID` 指向目标页，`States[0].Title` 是用户看到的文件夹名。
+fn collect_folder_titles(pages_dir: &Path) -> std::collections::HashMap<String, String> {
+	let mut out = std::collections::HashMap::new();
+
+	let Ok(entries) = std::fs::read_dir(pages_dir) else {
+		return out;
+	};
+
+	for entry in entries.flatten() {
+		let manifest_path = entry.path().join("manifest.json");
+		let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+			continue;
+		};
+		let Ok(json) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+		else {
+			continue;
+		};
+
+		// 递归找所有 openchild 动作
+		collect_folder_titles_from_value(&json, &mut out);
+	}
+
+	out
+}
+
+fn collect_folder_titles_from_value(
+	value: &serde_json::Value,
+	out: &mut std::collections::HashMap<String, String>,
+) {
+	match value {
+		serde_json::Value::Object(map) => {
+			// 是 openchild 动作吗？
+			if map.get("UUID").and_then(|v| v.as_str())
+				== Some("com.elgato.streamdeck.profile.openchild")
+			{
+				let target = map
+					.get("Settings")
+					.and_then(|s| s.get("ProfileUUID"))
+					.and_then(|v| v.as_str())
+					.unwrap_or("")
+					.trim()
+					.to_lowercase();
+
+				let title = map
+					.get("States")
+					.and_then(|s| s.as_array())
+					.and_then(|a| a.first())
+					.and_then(|s| s.get("Title"))
+					.and_then(|v| v.as_str())
+					.unwrap_or("")
+					.trim();
+
+				if !target.is_empty() && !title.is_empty() {
+					out.insert(target, title.to_owned());
+				}
+			}
+			for v in map.values() {
+				collect_folder_titles_from_value(v, out);
+			}
+		}
+		serde_json::Value::Array(arr) => {
+			for v in arr {
+				collect_folder_titles_from_value(v, out);
+			}
+		}
+		_ => {}
+	}
 }
 
 /// 把一页的 actions 转成 LeanDeck 的 Profile。

@@ -979,6 +979,17 @@ impl LeanDeckApp {
             return;
         }
 
+        // 先把 Elgato 的插件全部导入，否则迁移出来的键会因为「插件目录不存在」
+        // 被 core 清掉。这一步在迁移 profile 之前做。
+        let rt = crate::rt().clone();
+        let imported = rt
+            .block_on(async { leandeck_core::events::frontend::plugins::import_from_elgato().await })
+            .unwrap_or_default();
+        if !imported.is_empty() {
+            rt.block_on(async { leandeck_core::plugin::initialise_plugins() });
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+
         let mut total_keys = 0usize;
         let mut total_images = 0usize;
         let mut created = Vec::new();
@@ -1015,6 +1026,12 @@ impl LeanDeckApp {
                 )
                 .await
             });
+        }
+
+        // 迁移完立刻把新 profile 渲染到设备
+        if let Some(dev) = self.selected_device.clone() {
+            let rt2 = crate::rt().clone();
+            rt2.block_on(async { leandeck_core::renderer::render_profile(&dev).await }).ok();
         }
 
         self.reload_profiles();
