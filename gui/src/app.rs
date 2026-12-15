@@ -74,6 +74,11 @@ pub struct LeanDeckApp {
     texture_order: Vec<String>,
 
     new_profile_name: String,
+    /// 新建页面时弹出的输入框内容；`None` 表示输入框没打开。
+    ///
+    /// 和上面的 `new_profile_name` 分开存：侧栏那个是常驻的单行输入框，
+    /// 这里的是一次性弹窗，混用会让弹窗关掉后残留半截页名。
+    new_page_name: Option<String>,
     rename_buffer: String,
     confirm_delete: Option<String>,
 }
@@ -115,6 +120,7 @@ impl LeanDeckApp {
             textures: HashMap::new(),
             texture_order: Vec::new(),
             new_profile_name: String::new(),
+            new_page_name: None,
             rename_buffer: String::new(),
             confirm_delete: None,
         };
@@ -259,6 +265,63 @@ impl LeanDeckApp {
             }
             Err(e) => self.error(format!("切换失败: {}", e.description)),
         }
+    }
+
+    /// 以当前页为模板新建一页，并入当前页组后切过去。
+    ///
+    /// 模板而不是空白：用户要的多半是「再来一页放别的应用」，从空白页
+    /// 开始要重新摆 32 个键。模板化后改几个键就行。
+    fn add_page(&mut self, device: String, name: String) {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.error("页名不能为空");
+            return;
+        }
+
+        let template = self.profile.as_ref().map(|p| p.id.clone());
+        let current = template.clone().unwrap_or_default();
+        let rt = crate::rt().clone();
+
+        if let Err(e) = rt.block_on(async {
+            leandeck_core::events::frontend::profiles::create_profile(
+                device.clone(),
+                name.clone(),
+                template,
+            )
+            .await
+        }) {
+            self.error(format!("创建失败: {}", e.description));
+            return;
+        }
+
+        // 并入当前页组：否则新页在页切换器里看不见，翻页键也翻不到它。
+        //
+        // 当前页本来就不属于任何组（手工建的单页 profile 就是这样）时，
+        // 用「当前页 + 新页」现搭一个组。要是遇到空组就直接跳过，单页设备
+        // 上新建的页永远进不了切换器——那 `+` 按钮等于白给。
+        let group = rt.block_on(async {
+            leandeck_core::events::frontend::profiles::get_page_group(&device, &current).await
+        });
+
+        let mut next = if group.is_empty() && !current.is_empty() {
+            vec![current]
+        } else {
+            group
+        };
+        next.push(name.clone());
+
+        let groups: std::collections::HashMap<String, Vec<String>> =
+            next.iter().map(|p| (p.clone(), next.clone())).collect();
+
+        let _ = rt.block_on(async {
+            let mut stores = leandeck_core::store::profiles::DEVICE_STORES.write().await;
+            stores.set_page_groups(&device, groups)
+        });
+
+        self.new_page_name = None;
+        self.reload_profiles();
+        self.switch_to_profile(device, name.clone());
+        self.note(format!("已新建页 {name}"));
     }
 
     fn drain_events(&mut self) {
@@ -635,7 +698,10 @@ impl LeanDeckApp {
         //
         // 设备上的翻页键不一定每页都有（Elgato 原始配置就是这样），一旦翻到
         // 没翻页键的页就出不来。这里给一个永远可见的入口。
-        if self.page_group.len() > 1 {
+        //
+        // 整块不按「页组多于 1 页」来隐藏：单页设备上藏掉它，`+` 按钮也跟着
+        // 消失，用户就永远没机会建出第二页。页号按钮自己判断要不要画。
+        {
             ui.add_space(8.0);
             let current_index = self
                 .page_group
@@ -644,14 +710,17 @@ impl LeanDeckApp {
                 .unwrap_or(0);
 
             let mut goto: Option<String> = None;
+            let mut want_new_page = false;
 
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
-                    // 把这一排水平居中：先算宽度再塞一个等宽的占位
+                    // 把这一排水平居中：先算宽度再塞一个等宽的占位。
+                    // `+` 按钮也计入宽度，否则整排会偏左半个按钮。
                     let total = self.page_group.len();
                     let button_w = 30.0;
                     let spacing = ui.spacing().item_spacing.x;
-                    let width = total as f32 * button_w + (total.saturating_sub(1)) as f32 * spacing;
+                    let count = total as f32 + 1.0;
+                    let width = count * button_w + (count - 1.0) * spacing;
                     let pad = ((ui.available_width() - width) / 2.0).max(0.0);
                     ui.add_space(pad);
 
@@ -668,6 +737,14 @@ impl LeanDeckApp {
                             goto = Some(page.clone());
                         }
                     }
+
+                    if ui
+                        .add_sized([button_w, 24.0], egui::Button::new("+"))
+                        .on_hover_text("新建页面")
+                        .clicked()
+                    {
+                        want_new_page = true;
+                    }
                 });
             });
 
@@ -675,6 +752,10 @@ impl LeanDeckApp {
                 && Some(&target) != self.profile.as_ref().map(|p| &p.id)
             {
                 self.switch_to_profile(device.id.clone(), target);
+            }
+
+            if want_new_page {
+                self.new_page_name = Some(String::new());
             }
         }
 
@@ -690,6 +771,50 @@ impl LeanDeckApp {
                     ui.label(egui::RichText::new(format!("{} 个触摸点", device.touchpoints)).small().weak());
                 }
             });
+        }
+
+        // 新建页面的名字输入框。
+        //
+        // 不用侧栏那种常驻输入框：页名只在点 `+` 的那一刻有意义，弹窗能顺带
+        // 给出「回车确认」，也避免用户以为那个常驻框是在给 profile 改名。
+        if let Some(mut name) = self.new_page_name.take() {
+            let mut open = true;
+            let mut confirmed = false;
+            // 「取消」不能直接改 `open`：`open` 已经被 `.open(&mut open)` 借给
+            // 窗口了，闭包里再改就是二次可变借用。用一个中转标记，窗口关闭
+            // （点 X）和点「取消」最后都归到「不保留输入内容」。
+            let mut cancelled = false;
+            egui::Window::new("新建页面")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("页名");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut name)
+                            .desired_width(220.0)
+                            .hint_text("例如：Companion XL 3"),
+                    );
+                    // 回车直接确认，少点一次鼠标。
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirmed = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("创建").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+
+            if confirmed {
+                self.add_page(device.id.clone(), name);
+            } else if open && !cancelled {
+                self.new_page_name = Some(name);
+            }
         }
     }
 
