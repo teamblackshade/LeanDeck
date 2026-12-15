@@ -162,6 +162,25 @@ pub struct TextSpec<'a> {
     pub align: Align,
     pub bold: bool,
     pub underline: bool,
+    /// 指定文字块中心的 y 坐标（像素）。`None` 表示按 `align` 自动定位。
+    ///
+    /// 时钟这类需要精确排版的地方会用它，避免受行高/行距影响。
+    pub centre_y: Option<f32>,
+    /// 指定文字块中心的 x 坐标。`None` 表示水平居中。
+    pub centre_x: Option<f32>,
+}
+
+/// 量一段文字在给定字号下的宽度。
+///
+/// 用于自动缩字：放不下就调小，避免文字被键面边缘裁掉。
+pub fn measure_text(text: &str, px: f32) -> f32 {
+    let Some(font) = font() else {
+        return 0.0;
+    };
+    let scaled = font.font.as_scaled(PxScale::from(px.max(1.0)));
+    text.chars()
+        .map(|c| scaled.h_advance(scaled.scaled_glyph(c).id))
+        .sum()
 }
 
 /// 画一段可能多行的文字。
@@ -177,11 +196,21 @@ pub fn draw_text(canvas: &mut RgbaImage, spec: &TextSpec<'_>) {
     let line_height = scaled.height() + scaled.line_gap();
     let total_height = line_height * lines.len() as f32;
 
-    let mut base_y = match spec.align {
-        Align::Top => scaled.ascent(),
-        Align::Middle => (canvas.height() as f32 - total_height) / 2.0 + scaled.ascent(),
-        Align::Bottom => canvas.height() as f32 - total_height + scaled.ascent(),
+    // 垂直定位。
+    //
+    // 多行时要把整块文字当成一个整体居中：先算出这块的顶部，再加
+    // ascent 得到第一行的基线。之前直接用 `(canvas - total_height) / 2
+    // + ascent`，在 line_gap 非零时会把文字整体推高。
+    let block_top = match spec.centre_y {
+        // 指定了中心点：把整块文字的中心对到那里。
+        Some(centre) => centre - total_height / 2.0,
+        None => match spec.align {
+            Align::Top => 0.0,
+            Align::Middle => (canvas.height() as f32 - total_height) / 2.0,
+            Align::Bottom => canvas.height() as f32 - total_height,
+        },
     };
+    let mut base_y = block_top + scaled.ascent();
 
     for line in &lines {
         if line.is_empty() {
@@ -189,9 +218,12 @@ pub fn draw_text(canvas: &mut RgbaImage, spec: &TextSpec<'_>) {
             continue;
         }
 
-        // 水平居中
+        // 水平定位：默认居中，指定 centre_x 时按该中心对齐。
         let width: f32 = line.chars().map(|c| scaled.h_advance(scaled.scaled_glyph(c).id)).sum();
-        let mut pen_x = (canvas.width() as f32 - width) / 2.0;
+        let mut pen_x = match spec.centre_x {
+            Some(centre) => centre - width / 2.0,
+            None => (canvas.width() as f32 - width) / 2.0,
+        };
 
         for ch in line.chars() {
             let gid = scaled.scaled_glyph(ch).id;

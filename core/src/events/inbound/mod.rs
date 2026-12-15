@@ -4,6 +4,30 @@ mod property_inspector;
 mod settings;
 mod states;
 
+/// 测试/诊断用：模拟一次按键按下，走完整事件链。
+///
+/// 只给 `examples/` 里的探针用，正常代码不该调它。
+pub async fn simulate_key_down(device: &str, position: u8) -> Result<(), anyhow::Error> {
+	devices::key_down(PayloadEvent {
+		payload: devices::PressPayload {
+			device: device.to_owned(),
+			position,
+		},
+	})
+	.await
+}
+
+/// 测试/诊断用：模拟一次按键松手。
+pub async fn simulate_key_up(device: &str, position: u8) -> Result<(), anyhow::Error> {
+	devices::key_up(PayloadEvent {
+		payload: devices::PressPayload {
+			device: device.to_owned(),
+			position,
+		},
+	})
+	.await
+}
+
 use crate::{
 	shared::ActionContext,
 	store::profiles::{acquire_locks, get_instance},

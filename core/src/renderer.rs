@@ -19,16 +19,82 @@
 
 use crate::shared::{ActionInstance, Context, DEVICES};
 
+/// 这个键是不是由插件负责画图。
+///
+/// Elgato 内置动作的插件名是 `com.elgato.streamdeck.*`，这些没有真实插件
+/// 进程，必须由 [`crate::key_render`] 自己合成。
+/// 其余（media-keys / hwmon / weather / Companion …）都有自己的进程，
+/// 会通过 `setImage` 把图推回来，我们不能插手。
+fn is_plugin_owned(instance: &ActionInstance) -> bool {
+    let plugin = instance.action.plugin.as_str();
+
+    // Elgato 内置动作没有真实插件进程，必须由我们合成。
+    if plugin.is_empty() || plugin.starts_with("com.elgato.streamdeck") || plugin == "opendeck" || plugin.starts_with("opendeck.") {
+        return false;
+    }
+
+    // 这些插件是 HTML 插件（依赖 SDK 全局 `Action` 类），零 webview 架构下
+    // 根本起不来，永远不会有人 `setImage`。当作内置动作处理，由我们自己画。
+    if crate::plugin::is_html_only_plugin(plugin) {
+        return false;
+    }
+
+    true
+}
+
 /// 渲染并推送一个键。
 ///
 /// `image` 为 `None` 时清空该键。
 pub async fn push_key(context: &Context, image: Option<String>) {
+    // 熄屏期间禁止任何推图：否则时钟 ticker、插件 setImage、切页渲染
+    // 都会把刚清空的屏幕重新点亮，用户看到的就是「按熄屏没反应」。
+    if crate::device_sleep::is_device_sleeping(&context.device) {
+        return;
+    }
+
+    // 切页竞态防护：确认这个键当前仍属于「选中的 profile」。
+    //
+    // 插件的 `setImage` 是异步的。切页时我们会发 willDisappear，但插件
+    // 可能在几百毫秒后才把图推回来——那时 `position` 相同，会直接盖到
+    // 新页的键上（用户看到的就是「旧页封面挤掉新页内容」）。
+    //
+    // 硬件层只认 device + position，不认 profile，所以必须在这里挡。
+    if !still_on_selected_profile(context) {
+        log::debug!(
+            "丢弃过期的键面推送: {} position={}（当前页已不是 {}）",
+            context.device,
+            context.position,
+            context.profile
+        );
+        return;
+    }
+
     if let Err(error) = crate::events::outbound::devices::update_image(context.clone(), image).await {
         log::warn!("推送键面图失败 ({}:{}): {error}", context.device, context.position);
     }
 }
 
+/// 这个键是否仍属于设备当前选中的 profile。
+///
+/// 用 `try_read` 而不是 `await`：`render_profile` 持锁时会调 `push_key`，
+/// 如果这里再等锁就死锁了。拿不到锁时保守返回 `true`。
+fn still_on_selected_profile(context: &Context) -> bool {
+    // 直接读 DeviceConfig 里的 `selected_profile` 字段，避免 `&mut self`
+    // 的需求（读锁不能提供可变借用）。
+    let Ok(stores) = crate::store::profiles::DEVICE_STORES.try_read() else {
+        return true;
+    };
+
+    stores
+        .selected_profile_of(&context.device)
+        .map(|selected| selected == context.profile)
+        .unwrap_or(true)
+}
+
 /// 渲染单个实例并推到设备。
+///
+/// 插件刚通过 `setImage` / `setTitle` / `setState` 改过这个实例，
+/// 图已经存在 `states[current_state].image` 里，直接用它合成即可。
 pub async fn render_key(instance: &ActionInstance) {
     let context = Context::from(&instance.context);
     let image = crate::key_render::render_instance(instance);
@@ -39,6 +105,11 @@ pub async fn render_key(instance: &ActionInstance) {
 ///
 /// 这是「设备连接后能看到东西」的关键函数。它不依赖任何 UI。
 pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
+    // 熄屏时什么都不画。
+    if crate::device_sleep::is_device_sleeping(device_id) {
+        return Ok(());
+    }
+
     let Some(device) = DEVICES.get(device_id).map(|d| d.clone()) else {
         return Err(anyhow::anyhow!("设备 {device_id} 未注册"));
     };
@@ -65,14 +136,20 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
 
         match profile.keys.get(position).and_then(|s| s.as_ref()) {
             Some(instance) => {
+                // 插件负责的键（media-keys / hwmon / weather / Companion …）
+                // 绝对不能在这里推图：插件会自己发 `setImage`，而我们推的
+                // `None` 会把刚画好的图清成黑色。
+                //
+                // 这正是「打开 Companion 再切回来 media-keys 就黑、按一下才
+                // 恢复」的原因——willAppear 让插件画了图，紧接着这里的
+                // render_profile 又把它清掉，插件的缓存以为已画过不再补发。
+                if is_plugin_owned(instance) {
+                    continue;
+                }
+
                 // 内置动作（Elgato 编译进 exe 的那些）没有插件会给它发图，
                 // 只能靠这里主动渲染。
                 let image = crate::key_render::render_instance(instance);
-                log::debug!(
-                    "键 {position} {} → {}",
-                    instance.action.uuid,
-                    image.as_ref().map(|i| i.len()).unwrap_or(0)
-                );
                 push_key(&context, image).await;
             }
             None => {
@@ -96,6 +173,30 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
         }
     }
 
+    // 插件键：跳过本地渲染，但要**通知插件重画**。
+    //
+    // 之前只是 `continue` 跳过，结果屏幕清空后插件内部的「已画过」
+    // 缓存还在，以为不用重发，那些键就永远黑着——「刷新后媒体键不恢复」
+    // 就是这个。发 `willAppear` 会让插件清掉自己那格缓存并重新 setImage。
+    let mut plugin_owned = Vec::new();
+    for position in 0..key_count {
+        if let Some(instance) = profile.keys.get(position).and_then(|s| s.as_ref())
+            && is_plugin_owned(instance)
+        {
+            plugin_owned.push(instance.clone());
+        }
+    }
+
+    for instance in plugin_owned {
+        log::debug!(
+            "通知插件重画: {} position={} plugin={}",
+            instance.action.uuid,
+            instance.context.position,
+            instance.action.plugin
+        );
+        let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
+    }
+
     log::info!("渲染完成：{device_id} 共 {key_count} 个键");
     Ok(())
 }
@@ -108,4 +209,63 @@ pub async fn initial_render(device_id: &str) {
     if let Err(error) = render_profile(device_id).await {
         log::warn!("首次渲染失败: {error}");
     }
+}
+
+/// 启动时钟刷新循环。
+///
+/// 时钟键的内容必须随时间变。这里每 500ms 扫一遍所有设备的当前 profile，
+/// 只重画「分钟变了」的那些键——没变就什么都不做，CPU 开销接近零。
+///
+/// 用 500ms 而不是 60s：冒号闪烁需要亚秒精度，而一次扫描只是几次
+/// HashMap 查询，比来回启停定时器便宜。
+pub fn spawn_clock_ticker() {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tick.tick().await;
+
+            let now = chrono::Utc::now();
+            let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
+
+            for device_id in device_ids {
+                // 熄屏的设备不需要刷新。
+                if crate::device_sleep::is_device_sleeping(&device_id) {
+                    continue;
+                }
+
+                let Some(device) = crate::shared::DEVICES.get(&device_id).map(|d| d.clone()) else {
+                    continue;
+                };
+
+                let clocks = {
+                    let mut locks = crate::store::profiles::acquire_locks_mut().await;
+                    let Ok(selected) = locks.device_stores.get_selected_profile(&device_id) else {
+                        continue;
+                    };
+                    let Ok(store) = locks.profile_stores.get_profile_store(&device, &selected) else {
+                        continue;
+                    };
+
+                    store
+                        .value
+                        .keys
+                        .iter()
+                        .flatten()
+                        .filter(|i| i.action.uuid == "com.elgato.clocks.action" || i.action.uuid == "opendeck.clock")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+
+                for instance in clocks {
+                    let settings = crate::clock::ClockSettings::from_settings(&instance.settings);
+                    if !crate::clock::needs_redraw(&instance, &settings, now) {
+                        continue;
+                    }
+                    render_key(&instance).await;
+                }
+            }
+        }
+    });
 }

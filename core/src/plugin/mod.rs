@@ -16,6 +16,21 @@ use anyhow::anyhow;
 use log::{error, warn};
 use tokio::sync::{Mutex, RwLock};
 
+/// 已知是「纯 HTML 插件」的 ID——它们依赖 Elgato SDK 的全局 `Action` 类，
+/// 零 webview 架构下起不来，永远不会 `setImage`。
+///
+/// 这些插件的按键要当内置动作处理，由 core 自己合成画面，否则永远是黑键。
+const HTML_ONLY_PLUGINS: &[&str] = &[
+	"com.elgato.clocks",
+	"com.elgato.worldclock",
+	"com.elgato.weather",
+];
+
+/// 这个插件是不是纯 HTML 插件（跑不起来）。
+pub fn is_html_only_plugin(plugin: &str) -> bool {
+	HTML_ONLY_PLUGINS.iter().any(|p| plugin == *p || plugin.starts_with(&format!("{p}.")))
+}
+
 pub enum PluginChildType {
 	Wine,
 	Native,

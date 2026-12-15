@@ -50,6 +50,8 @@ fn main() -> eframe::Result<()> {
 
     runtime.spawn(async {
         leandeck_core::plugin::initialise_plugins();
+        // 时钟键需要随时间自己刷新。
+        leandeck_core::renderer::spawn_clock_ticker();
         // 设备热插拔轮询
         loop {
             leandeck_core::device::initialise_devices().await;

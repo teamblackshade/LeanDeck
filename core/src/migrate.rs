@@ -285,11 +285,46 @@ pub fn migrate_profile(
 	// 子文件夹迁移后就有语义化的名字。
 	let folder_titles = collect_folder_titles(&pages_dir);
 
-	// 已成功写出的 profile 数，用于生成连续序号。
+	// ── 第一趟：先把每一页的最终名字定下来 ────────────────────────────
+	//
+	// 必须两趟：openchild 动作里存的是**目标页的 UUID**，而迁移后 profile
+	// 是按文件名寻址的。不知道全部页的最终名字，就没法改写这些引用。
+	let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+	let mut planned = 0usize;
+	for page_id in page_ids.iter() {
+		if !pages_dir.join(page_id).join("manifest.json").is_file() {
+			continue;
+		}
+
+		let is_declared_page = manifest
+			.pages
+			.as_ref()
+			.map(|p| p.pages.iter().any(|id| id.eq_ignore_ascii_case(page_id)))
+			.unwrap_or(false);
+
+		// manifest 里声明的「页」→ 原名 / 原名 + 序号；
+		// 子文件夹页（不在 Pages 里）→ 用指向它的文件夹动作标题命名，
+		// 这样迁移后叫「Apps」「Emojis」，而不是无意义的「Default Profile 3」。
+		let name = if is_declared_page {
+			if planned == 0 {
+				base_name.clone()
+			} else {
+				format!("{base_name} {planned}")
+			}
+		} else {
+			folder_titles
+				.get(&page_id.to_lowercase())
+				.cloned()
+				.unwrap_or_else(|| format!("{base_name} {planned}"))
+		};
+
+		names.insert(page_id.to_lowercase(), name);
+		planned += 1;
+	}
+
+	// ── 第二趟：构建 profile 并改写 ProfileUUID 引用 ──────────────────
 	let mut emitted = 0usize;
 
-	// index 用于命名序号，mitted 是真正写出去的页数（跳过空页后会小于 index）。
-	// 这样命名连续，不会出现 Comic 1、Comic 3 这种跳号。
 	for page_id in page_ids.iter() {
 		let page_path = pages_dir.join(page_id).join("manifest.json");
 		if !page_path.is_file() {
@@ -318,31 +353,23 @@ pub fn migrate_profile(
 			}
 		};
 
-		// profile 名：
-		//
-		// - manifest 里声明的「页」→ 原名 / 原名 + 序号
-		// - 子文件夹页（不在 Pages 里）→ 用指向它的文件夹动作标题命名，
-		//   这样迁移后叫「Apps」「Emojis」，而不是无意义的「Default Profile 3」
+		// profile 名：第一趟已经算好，这里直接取。
 		let is_declared_page = manifest
 			.pages
 			.as_ref()
 			.map(|p| p.pages.iter().any(|id| id.eq_ignore_ascii_case(page_id)))
 			.unwrap_or(false);
 
-		let profile_name = if is_declared_page {
-			if emitted == 0 {
-				base_name.clone()
-			} else {
-				format!("{base_name} {emitted}")
-			}
-		} else {
-			folder_titles
-				.get(&page_id.to_lowercase())
-				.cloned()
-				.unwrap_or_else(|| format!("{base_name} {emitted}"))
-		};
+		let profile_name = names
+			.get(&page_id.to_lowercase())
+			.cloned()
+			.unwrap_or_else(|| format!("{base_name} {emitted}"));
 
 		let mut profile = build_profile(&page, page_id, &profile_name, device, columns, rows, &mut report)?;
+
+		// 把 openchild 动作里的 Elgato 页 UUID 换成迁移后的 profile 名。
+		// 不做这一步，按键会去找一个不存在的 profile，翻页/进文件夹全部失效。
+		rewrite_profile_references(&mut profile, &names);
 
 		// 完全空的页（Elgato 会留下这种残留页，Actions 为 null）不值得迁移，
 		// 迁过来只会变成一堆没名字的空 profile 干扰用户。
@@ -380,10 +407,47 @@ pub fn migrate_profile(
 		}
 	}
 
+	// 注意：这里**不**自动补翻页键。
+	//
+	// 之前试过给每页塞 page.previous/next，但有些页 32 格全满（比如
+	// Companion XL 2），补键就得覆盖用户自己的键。翻页统一交给 GUI 的
+	// 页切换器，profile 内容保持和 Elgato 一致。
+
 	Ok(report)
 }
 
-/// 扫所有页，找出「打开子文件夹」的动作，建立 目标页 UUID → 文件夹标题 的映射。
+/// 把 profile 里所有 `openchild` 动作的 `ProfileUUID` 换成迁移后的 profile 名。
+///
+/// Elgato 用页 UUID 寻址，LeanDeck 用 profile 文件名寻址。不改写的话，
+/// 「进文件夹」按下后会在找一个不存在的 profile，静默失败。
+fn rewrite_profile_references(profile: &mut crate::shared::Profile, names: &std::collections::HashMap<String, String>) {
+	fn visit(instance: &mut crate::shared::ActionInstance, names: &std::collections::HashMap<String, String>) {
+		if instance.action.uuid == "com.elgato.streamdeck.profile.openchild"
+			&& let Some(raw) = instance.settings.get("ProfileUUID").and_then(|v| v.as_str())
+		{
+			let key = raw.trim().trim_matches('"').to_lowercase();
+			if let Some(name) = names.get(&key) {
+				instance.settings["ProfileUUID"] = serde_json::Value::String(name.clone());
+			}
+		}
+
+		if let Some(children) = &mut instance.children {
+			for child in children {
+				visit(child, names);
+			}
+		}
+	}
+
+	for slot in profile.keys.iter_mut().flatten() {
+		visit(slot, names);
+	}
+	for slot in profile.sliders.iter_mut().flatten() {
+		visit(slot, names);
+	}
+	for slot in profile.infobars.iter_mut().flatten() {
+		visit(slot, names);
+	}
+}
 ///
 /// Elgato 的文件夹动作是 `com.elgato.streamdeck.profile.openchild`，
 /// `settings.ProfileUUID` 指向目标页，`States[0].Title` 是用户看到的文件夹名。
@@ -579,6 +643,10 @@ fn convert_action(
 	};
 
 	// 多动作：把子动作也转过来
+	//
+	// Elgato 用 `com.elgato.streamdeck.multiactions.routine`，LeanDeck 内部
+	// 用 `opendeck.multiaction`（这个标识符不能改）。不改写的话，keypad 里
+	// 判断 `uuid == "opendeck.multiaction"` 永远不成立，宏按键按下去毫无反应。
 	let children = if action.uuid.ends_with("multiactions.routine") {
 		let mut kids = Vec::new();
 		for (group_index, group) in action.actions.iter().enumerate() {
@@ -596,6 +664,13 @@ fn convert_action(
 		None
 	};
 
+	let is_multi_action = action.uuid.ends_with("multiactions.routine");
+	let uuid = if is_multi_action {
+		"opendeck.multiaction".to_owned()
+	} else {
+		action.uuid.clone()
+	};
+
 	Some(crate::shared::ActionInstance {
 		action: crate::shared::Action {
 			name: if action.name.is_empty() {
@@ -603,7 +678,7 @@ fn convert_action(
 			} else {
 				action.name.clone()
 			},
-			uuid: action.uuid.clone(),
+			uuid,
 			plugin: plugin_id,
 			tooltip: String::new(),
 			icon: String::new(),

@@ -10,7 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use serde::Serialize;
 
-static KEY_DOWN_TARGETS: LazyLock<DashMap<(String, u8), Context>> = LazyLock::new(DashMap::new);
+static KEY_DOWN_TARGETS: LazyLock<DashMap<(String, u8), (Context, std::time::Instant)>> = LazyLock::new(DashMap::new);
 
 #[derive(Serialize)]
 struct KeyEvent {
@@ -32,7 +32,7 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 	};
 
 	let _ = key_moved(crate::ui(), context.clone(), true).await;
-	KEY_DOWN_TARGETS.insert((device.to_owned(), key), context.clone());
+	KEY_DOWN_TARGETS.insert((device.to_owned(), key), (context.clone(), std::time::Instant::now()));
 
 	let Some(instance) = get_slot_mut(&context, &mut locks).await? else { return Ok(()) };
 	if instance.action.uuid == "opendeck.multiaction" {
@@ -117,6 +117,13 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		// 内置动作（Elgato 编译进 exe 的那些）由 core 直接执行，
 		// 不经过 WebSocket。这样迁移过来的 profile 立刻可用。
 		if crate::builtin_actions::handles(&instance.action.uuid) {
+			// 「打开应用」要区分短按/长按：短按启动或切前台，长按退出。
+			// 所以按下时不做事，等 `key_up` 拿到按住时长再决定。
+			if crate::builtin_actions::is_open_app(&instance.action.uuid) {
+				drop(locks);
+				return Ok(());
+			}
+
 			let clone = instance.clone();
 			drop(locks);
 			match crate::builtin_actions::execute(&clone).await {
@@ -160,15 +167,31 @@ pub async fn key_up(device: &str, key: u8) -> Result<(), anyhow::Error> {
 	};
 
 	let _ = key_moved(crate::ui(), context.clone(), false).await;
-	let Some((_, expected_context)) = KEY_DOWN_TARGETS.remove(&(device.to_owned(), key)) else {
+	let Some((_, (expected_context, pressed_at))) = KEY_DOWN_TARGETS.remove(&(device.to_owned(), key)) else {
 		return Ok(());
 	};
 	if context != expected_context {
 		return Ok(());
 	}
 
+	let held = pressed_at.elapsed();
+
 	let slot = get_slot_mut(&context, &mut locks).await?;
 	let Some(instance) = slot else { return Ok(()) };
+
+	// 「打开应用」：短按启动或切前台，长按退出。
+	if crate::builtin_actions::is_open_app(&instance.action.uuid) {
+		let clone = instance.clone();
+		drop(locks);
+
+		let long = held >= crate::app_window::LONG_PRESS;
+		match crate::builtin_actions::open_app_press(&clone, long) {
+			Ok(()) => {}
+			Err(error) => log::warn!("打开应用失败: {error}"),
+		}
+
+		return Ok(());
+	}
 
 	if instance.action.uuid == "opendeck.toggleaction" {
 		let index = instance.current_state as usize;

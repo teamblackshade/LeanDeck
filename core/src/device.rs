@@ -117,6 +117,7 @@ pub async fn clear_screen(id: &str) -> Result<(), anyhow::Error> {
 }
 
 pub async fn set_brightness(id: &str, brightness: u8) {
+	log::info!("设置亮度 {id} → {brightness}");
 	if let Some(device) = ELGATO_DEVICES.read().await.get(id) {
 		let _ = device.set_brightness(brightness.clamp(0, 100)).await;
 		let _ = device.flush().await;

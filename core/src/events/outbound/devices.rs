@@ -123,11 +123,13 @@ pub async fn set_brightness(brightness: u8) -> Result<(), anyhow::Error> {
 }
 
 /// Set the brightness for a specific device.
+///
+/// 注意：这里**不能**因为设备在休眠就提前返回。
+///
+/// 熄屏动作本身就是「标记休眠 → 把亮度设成 0」，唤醒是「清标记 →
+/// 恢复亮度」。如果在入口处挡掉休眠设备，这两步都做不成，
+/// 屏幕永远停在原亮度——这正是「按熄屏没反应」的根因。
 pub async fn set_device_brightness(device: &str, brightness: u8) -> Result<(), anyhow::Error> {
-	if crate::device_sleep::is_device_sleeping(device) {
-		return Ok(());
-	}
-
 	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device[..2]) {
 		send_to_plugin(
 			plugin,

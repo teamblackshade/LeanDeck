@@ -53,6 +53,12 @@ pub struct LeanDeckApp {
     profile: Option<Profile>,
     selected_slot: Option<usize>,
 
+    /// 当前 profile 所在的「页组」顺序（同组内的兄弟页）。
+    ///
+    /// Elgato 的页是 profile 目录里的多页，迁移后每页成了独立 profile。
+    /// GUI 用它画页切换器，用户才能自由跳转，不必依赖页里的翻页键。
+    page_group: Vec<String>,
+
     categories: Vec<(String, leandeck_core::shared::Category)>,
     action_filter: String,
 
@@ -98,6 +104,7 @@ impl LeanDeckApp {
             profiles: Vec::new(),
             profile: None,
             selected_slot: None,
+            page_group: Vec::new(),
             categories: Vec::new(),
             action_filter: String::new(),
             plugins: Vec::new(),
@@ -196,21 +203,29 @@ impl LeanDeckApp {
     fn reload_profile(&mut self) {
         let Some(device) = self.selected_device.clone() else {
             self.profile = None;
+            self.page_group.clear();
             return;
         };
         let rt = crate::rt().clone();
         match rt.block_on(async {
-            leandeck_core::events::frontend::profiles::get_selected_profile(device).await
+            leandeck_core::events::frontend::profiles::get_selected_profile(device.clone()).await
         }) {
             Ok(p) => {
                 if !self.profiles.contains(&p.id) {
                     self.profiles.push(p.id.clone());
                     self.profiles.sort();
                 }
+
+                // 同步页组，供上方的页切换器使用。
+                self.page_group = rt.block_on(async {
+                    leandeck_core::events::frontend::profiles::get_page_group(&device, &p.id).await
+                });
+
                 self.profile = Some(p);
             }
             Err(e) => {
                 self.profile = None;
+                self.page_group.clear();
                 self.error(format!("读取 profile 失败: {}", e.description));
             }
         }
@@ -226,6 +241,23 @@ impl LeanDeckApp {
             leandeck_core::events::frontend::profiles::get_selected_profile(device).await
         }) {
             self.profile = Some(p);
+        }
+    }
+
+    /// 切换 profile（GUI 的页切换器和侧边栏共用）。
+    fn switch_to_profile(&mut self, device: String, target: String) {
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::profiles::set_selected_profile(device, target.clone()).await
+        }) {
+            Ok(()) => {
+                self.selected_slot = None;
+                self.editor = None;
+                self.rename_buffer.clear();
+                self.reload_profile();
+                self.note(format!("已切换到 {target}"));
+            }
+            Err(e) => self.error(format!("切换失败: {}", e.description)),
         }
     }
 
@@ -358,20 +390,7 @@ impl LeanDeckApp {
                 });
             if let Some(p) = picked {
                 if let Some(device) = self.selected_device.clone() {
-                    let rt = crate::rt().clone();
-                    match rt.block_on(async {
-                        leandeck_core::events::frontend::profiles::set_selected_profile(device, p.clone())
-                            .await
-                    }) {
-                        Ok(()) => {
-                            self.selected_slot = None;
-                            self.editor = None;
-                            self.rename_buffer.clear();
-                            self.reload_profile();
-                            self.note(format!("已切换到 {p}"));
-                        }
-                        Err(e) => self.error(format!("切换失败: {}", e.description)),
-                    }
+                    self.switch_to_profile(device, p);
                 }
             }
 
@@ -516,8 +535,63 @@ impl LeanDeckApp {
         ui.horizontal(|ui| {
             ui.heading(&device.name);
             ui.label(egui::RichText::new(format!("{}×{}", device.columns, device.rows)).weak());
-            ui.separator();
-            ui.label(format!("Profile: {}", profile.id));
+        });
+
+        // ── 页切换器 ────────────────────────────────────────────────
+        //
+        // 设备上的翻页键不一定每页都有（Elgato 原始配置就是这样），
+        // 一旦翻到没翻页键的页就出不来。这里给一个永远可见的入口。
+        if self.page_group.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("页").small().weak());
+
+                let current_index = self
+                    .page_group
+                    .iter()
+                    .position(|p| Some(p) == self.profile.as_ref().map(|pr| &pr.id))
+                    .unwrap_or(0);
+                let total = self.page_group.len();
+
+                let mut goto: Option<String> = None;
+
+                if ui
+                    .add_enabled(current_index > 0, egui::Button::new("◀").small())
+                    .clicked()
+                {
+                    goto = self.page_group.get(current_index.wrapping_sub(1)).cloned();
+                }
+
+                for (index, page) in self.page_group.clone().iter().enumerate() {
+                    let selected = index == current_index;
+                    let label = format!("{}", index + 1);
+                    if ui
+                        .add(egui::Button::new(label).small().selected(selected))
+                        .on_hover_text(page)
+                        .clicked()
+                    {
+                        goto = Some(page.clone());
+                    }
+                }
+
+                if ui
+                    .add_enabled(current_index + 1 < total, egui::Button::new("▶").small())
+                    .clicked()
+                {
+                    goto = self.page_group.get(current_index + 1).cloned();
+                }
+
+                ui.label(egui::RichText::new(format!("{}/{}", current_index + 1, total)).small().weak());
+
+                if let Some(target) = goto
+                    && Some(&target) != self.profile.as_ref().map(|p| &p.id)
+                {
+                    self.switch_to_profile(device.id.clone(), target);
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Profile: {}", profile.id)).weak());
         });
 
         ui.add_space(6.0);

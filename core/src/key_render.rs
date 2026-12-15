@@ -18,6 +18,12 @@ use crate::render::{self, Align, TextSpec};
 use image::Rgba;
 use crate::shared::ActionInstance;
 
+/// 没有显式背景色、也没有图时的键面底色。
+///
+/// 取深灰而不是纯黑：Elgato 的键帽本身是深色的，纯黑会让整块板子远看
+/// 像没通电。这个值接近 Elgato 官方默认键面的观感。
+const DEFAULT_KEY_BACKGROUND: Rgba<u8> = Rgba([38, 38, 38, 255]);
+
 /// 把实例当前状态渲染成 data URI。
 ///
 /// 返回 `None` 表示这个实例没有任何可画的内容（连背景色都没有），
@@ -30,7 +36,14 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
 
     let mut canvas = RgbaImage::new(render::KEY_SIZE, render::KEY_SIZE);
 
-    // 1) 背景色。Elgato 的默认值是 "#000000"，那种情况跳过（保持透明/黑）。
+    // 1) 背景色。
+    //
+    // Elgato 的默认值是 "#000000"（或空），这种情况在官方软件里显示为
+    // **深灰键面**而不是纯黑——因为 Elgato 的键帽本身有底色，纯黑看起来
+    // 像坏键。迁移过来的内置动作大多没有背景色，如果照搬纯黑，整块板子
+    // 远看就是「一片黑」。
+    //
+    // 所以：没有显式背景色时铺一层深灰，让每个键都有实体感。
     let background = render::parse_colour(&state.background_colour);
     let has_background = background.is_some_and(|c| c != Rgba([0, 0, 0, 255]));
 
@@ -41,7 +54,7 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&state.image);
 
-    let picture = if image_source.trim().is_empty() {
+    let mut picture = if image_source.trim().is_empty() {
         None
     } else {
         crate::image_source::resolve_image_bytes(image_source)
@@ -49,13 +62,48 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
             .and_then(|bytes| image::load_from_memory(&bytes).ok())
     };
 
-    // 标题文字。
+    // 时钟是动态内容：画布上直接写字，不走「图片」路径。
+    if is_clock(instance) {
+        return Some(render_clock(instance));
+    }
+
+    // 没有图片时，如果是「打开应用」动作，从 exe/lnk 里提取系统图标。
     //
-    // Elgato 的 `show` 语义是「有图标时是否叠加标题」。迁移过来的内置动作
-    // （openapp / hotkey / openchild …）在官方数据里只有 `Title`，图标由
-    // Elgato 程序自带的资源提供，我们没有那份资源，所以这些键 `show=false`
-    // 且没有图。此时若还遵守 `show` 就会得到纯黑键——用户完全认不出按键。
-    // 因此：只有在「确实有图或背景色」时才尊重 `show`，否则退回显示标题。
+    // Elgato 官方按键显示的是应用图标 + 名称，图标是运行时从系统取的，
+    // 迁移过来的数据里没有图片文件。不补这一步，所有快捷启动键都只有文字。
+    if picture.is_none()
+        && let Some(icon) = app_icon_for(instance)
+    {
+        picture = Some(icon);
+    }
+
+    // 还没有图时，给「功能键」画矢量图标。
+    //
+    // 截屏 / 语音输入 / 熄屏 / 翻页这些动作在 Elgato 官方是带图标的，图标
+    // 在 Elgato 自己的资源包里。迁移过来的数据只有标题，键面就是一片深灰
+    // 加几个字——用户明确要求补图标。
+    //
+    // 只在完全没有图时补：用户自己配了图的键不动。
+    let glyph = if picture.is_none() {
+        crate::glyphs::glyph_for(&instance.action.uuid, &instance.settings)
+    } else {
+        None
+    };
+
+    // Elgato 的 `show` 语义是「有图标时是否叠加标题」。
+    //
+    // 迁移过来的内置动作（openapp / hotkey / openchild …）在官方数据里只有
+    // `Title`，图标由 Elgato 自带资源提供，我们没有那份资源。这些键
+    // `show=false` 且没有图——若严格遵守 `show` 就只剩底色，用户认不出按键。
+    //
+    // 规则：
+    // - 有图 且 show=true  → 图标 + 标题（官方标准布局）
+    // - 有图 且 show=false → 只有图标
+    // - 没图               → 只有标题（标题是唯一信息）
+    //
+    // 注意 `picture` 此时可能来自 app_icon_for（系统图标），那种情况下
+    // 图标是「我们补的」而不是用户配置的，标题仍然要画——否则快捷启动键
+    // 只剩下一个图标，看不出是哪个应用。
     let title = state
         .text_override
         .as_deref()
@@ -63,22 +111,39 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
         .unwrap_or(&state.text);
     let has_title = !title.trim().is_empty();
 
-    let draw_title = has_title && (state.show || (picture.is_none() && !has_background));
+    let icon_is_synthesised = picture.is_some() && state.image.trim().is_empty() && state.image_override.is_none();
+    let draw_title = has_title && (state.show || picture.is_none() || icon_is_synthesised);
 
-    if picture.is_none() && !has_background && !draw_title {
+    // 空键（无图、无背景、无标题、无图标）才返回 None 交给调用方清空。
+    // 其余一律出图：即使只有标题，也要配上深灰底，否则就是黑键。
+    if picture.is_none() && glyph.is_none() && !has_background && !has_title {
         return None;
     }
 
-    if let Some(colour) = background {
-        if has_background {
-            for pixel in canvas.pixels_mut() {
-                *pixel = colour;
-            }
+    if has_background {
+        let colour = background.unwrap();
+        for pixel in canvas.pixels_mut() {
+            *pixel = colour;
+        }
+    } else if picture.is_none() {
+        // 没有图、也没有有效背景色（空 / 纯黑）：铺深灰键面，
+        // 避免整块板子看起来是黑的。有图时不铺，让图自己带背景。
+        for pixel in canvas.pixels_mut() {
+            *pixel = DEFAULT_KEY_BACKGROUND;
         }
     }
 
     if let Some(picture) = &picture {
-        draw_picture(&mut canvas, picture, state.image_scale);
+        // 图标铺满整个键面。
+        //
+        // Elgato 官方按键就是整块图标 + 底部叠加名称，不是「小图标 + 大片空白」。
+        // 之前按比例缩放看起来像浮在中间，用户明确要求铺满。
+        draw_picture_at(&mut canvas, picture, 100, false);
+    }
+
+    // 功能键的矢量图标：画在上半部分，给底部标题留位置。
+    if let Some(glyph) = glyph {
+        crate::glyphs::draw(&mut canvas, glyph);
     }
 
     // 3) 标题
@@ -86,28 +151,280 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
         let colour = render::parse_colour(&state.colour).unwrap_or(Rgba([255, 255, 255, 255]));
         let stroke = render::parse_colour(&state.stroke_colour).unwrap_or(Rgba([0, 0, 0, 255]));
 
+        // 图标铺满时，文字直接叠在图上会看不清。在底部铺一条半透明黑带，
+        // 这是 Elgato 官方处理「有图标 + 有标题」时的做法。
+        if picture.is_some() {
+            draw_title_backdrop(&mut canvas);
+        }
+
+        // Elgato 的 FontSize 是 72px 预览下的逻辑像素，键面是 144px 所以乘 2。
+        // 再乘 1.15 补偿 ab_glyph 的 em 高度与可见字高之间的差距。
+        let base_px = f32::from(state.size.0).clamp(6.0, 96.0) * 2.0 * 1.15;
+
+        // 自动缩字：最长的行放不下就逐步缩小，避免文字被键面裁掉。
+        let padding = render::KEY_SIZE as f32 * 0.08;
+        let max_width = render::KEY_SIZE as f32 - padding * 2.0;
+        let mut px = base_px;
+        while px > 8.0 {
+            let widest = title
+                .split('\n')
+                .map(|line| render::measure_text(line, px))
+                .fold(0.0_f32, f32::max);
+            if widest <= max_width {
+                break;
+            }
+            px *= 0.92;
+        }
+
         render::draw_text(
             &mut canvas,
             &TextSpec {
                 text: title,
-                // Elgato 的 FontSize 是「逻辑像素」，键面是 144 而 UI 预览是 72，
-                // 所以这里乘 2。
-                px: f32::from(state.size.0).clamp(6.0, 96.0) * 2.0,
+                px,
                 colour,
                 stroke_colour: stroke,
                 stroke_px: f32::from(state.stroke_size.0),
-                align: Align::from_str(&state.alignment),
+                // 有图标时文字贴底（图标在上、名称在下）；纯文字时按
+                // Elgato 的 alignment 居中。
+                align: if picture.is_some() || glyph.is_some() { Align::Bottom } else { Align::from_str(&state.alignment) },
                 bold: state.style.to_lowercase().contains("bold"),
                 underline: state.underline,
+                centre_y: None,
+                centre_x: None,
             },
         );
+    }
+
+    // 4) 运行状态绿点。
+    //
+    // Elgato 官方会在「已运行的应用」右上角画一个小绿点。用户靠它判断
+    // 要不要再点一次，所以这是功能而不是装饰。
+    if let Some(path) = launch_path(instance)
+        && crate::app_running::is_running(path)
+    {
+        draw_status_dot(&mut canvas);
     }
 
     Some(render::to_data_uri(&canvas))
 }
 
-/// 按 `image_scale` 把图片缩放居中画到画布。
-fn draw_picture(canvas: &mut RgbaImage, picture: &image::DynamicImage, scale: u8) {
+/// 取出「打开应用」动作的启动路径，供图标和绿点共用。
+fn launch_path(instance: &ActionInstance) -> Option<&str> {
+    let uuid = instance.action.uuid.as_str();
+    if !(uuid.ends_with("system.openapp") || uuid.ends_with("system.open") || uuid.ends_with("system.website")) {
+        return None;
+    }
+
+    instance
+        .settings
+        .get("exec")
+        .or_else(|| instance.settings.get("bundle_path"))
+        .or_else(|| instance.settings.get("source"))
+        .or_else(|| instance.settings.get("path"))
+        .or_else(|| instance.settings.get("app"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty())
+}
+
+/// 在键面底部铺一条半透明黑带，让叠在图标上的标题可读。
+fn draw_title_backdrop(canvas: &mut RgbaImage) {
+    let height = canvas.height() as f32;
+    let start = (height * 0.62) as u32;
+
+    for y in start..canvas.height() {
+        // 从上到下渐深，避免生硬的横线。
+        let t = (y - start) as f32 / (canvas.height() - start).max(1) as f32;
+        let alpha = (t * 0.78).clamp(0.0, 0.78);
+
+        for x in 0..canvas.width() {
+            let dst = canvas.get_pixel_mut(x, y);
+            for i in 0..3 {
+                dst[i] = (dst[i] as f32 * (1.0 - alpha)).round() as u8;
+            }
+            dst[3] = 255;
+        }
+    }
+}
+
+/// 这个动作是不是时钟。
+fn is_clock(instance: &ActionInstance) -> bool {
+    instance.action.uuid == "com.elgato.clocks.action" || instance.action.uuid == "opendeck.clock"
+}
+
+/// 把时钟画成键面图。
+///
+/// 布局（用户指定）：
+/// - 背景：天气图（天空渐变 + 天气图标），没配地名时用深灰底
+/// - 前景：大号时间
+/// - 底部：星期 + 日期
+fn render_clock(instance: &ActionInstance) -> String {
+    let settings = crate::clock::ClockSettings::from_settings(&instance.settings);
+    let now = chrono::Utc::now();
+    let face = crate::clock::face(&settings, now);
+
+    let mut canvas = RgbaImage::new(render::KEY_SIZE, render::KEY_SIZE);
+
+    // 1) 背景：天气
+    let snapshot = if settings.weather_place.is_empty() {
+        None
+    } else {
+        crate::weather::current(&settings.weather_place)
+    };
+
+    match &snapshot {
+        Some(snapshot) => {
+            crate::weather::draw_background(&mut canvas, snapshot);
+        }
+        None => {
+            for pixel in canvas.pixels_mut() {
+                *pixel = DEFAULT_KEY_BACKGROUND;
+            }
+        }
+    }
+
+    // 有天气背景时，背景已经自带下半压暗，这里不再重复叠一层。
+    let has_weather = snapshot.is_some();
+
+    let size = canvas.width() as f32;
+
+    // 时间是主角：占满可用宽度，字号取到最大。
+    let time_px = if face.time.chars().count() <= 5 {
+        size * 0.40
+    } else if face.time.chars().count() <= 8 {
+        size * 0.30
+    } else {
+        size * 0.22
+    };
+
+    let time_colour = Rgba([255, 255, 255, 255]);
+    let subtitle_colour = if has_weather {
+        Rgba([214, 228, 245, 255])
+    } else {
+        Rgba([120, 190, 255, 255])
+    };
+
+    let has_subtitle = !face.subtitle.is_empty();
+    // 时间居中偏下，日期贴底。
+    let time_centre_y = if has_subtitle { size * 0.60 } else { size * 0.52 };
+
+    // 厚重描边：白色文字压在任意天气背景上都读得清。
+    let stroke_px = if has_weather { 3.0 } else { 1.5 };
+
+    render::draw_text(
+        &mut canvas,
+        &TextSpec {
+            text: &face.time,
+            px: time_px,
+            colour: time_colour,
+            stroke_colour: Rgba([0, 0, 0, 255]),
+            stroke_px,
+            align: Align::Middle,
+            bold: true,
+            underline: false,
+            centre_y: Some(time_centre_y),
+            centre_x: None,
+        },
+    );
+
+    if has_subtitle {
+        render::draw_text(
+            &mut canvas,
+            &TextSpec {
+                text: &face.subtitle,
+                px: size * 0.135,
+                colour: subtitle_colour,
+                stroke_colour: Rgba([0, 0, 0, 255]),
+                stroke_px: if has_weather { 2.0 } else { 1.0 },
+                align: Align::Middle,
+                bold: false,
+                underline: false,
+                centre_y: Some(size * 0.88),
+                centre_x: None,
+            },
+        );
+    }
+
+    // 温度放左上角，避开居中的时间。
+    if let Some(snapshot) = &snapshot {
+        render::draw_text(
+            &mut canvas,
+            &TextSpec {
+                text: &format!("{:.0}°", snapshot.temp),
+                px: size * 0.115,
+                colour: Rgba([226, 238, 252, 255]),
+                stroke_colour: Rgba([0, 0, 0, 255]),
+                stroke_px: 2.0,
+                align: Align::Middle,
+                bold: true,
+                underline: false,
+                centre_y: Some(size * 0.09),
+                // 左上角：留出 14% 左边距，避开居中的时间。
+                centre_x: Some(size * 0.16),
+            },
+        );
+    }
+
+    // 记录这次画的是哪一分钟，后台据此判断是否需要重画。
+    crate::clock::mark_drawn(instance, &settings, now);
+
+    render::to_data_uri(&canvas)
+}
+
+/// 在键面右上角画一个绿色状态点。
+fn draw_status_dot(canvas: &mut RgbaImage) {
+    const GREEN: Rgba<u8> = Rgba([52, 211, 88, 255]);
+    const RING: Rgba<u8> = Rgba([20, 24, 20, 255]);
+
+    let size = canvas.width() as f32;
+    let radius = size * 0.075;
+    let centre_x = size - radius - size * 0.09;
+    let centre_y = radius + size * 0.09;
+
+    // 先画一圈深色描边，让绿点在浅色图标上也看得清。
+    for dy in -(radius as i32 + 2)..=(radius as i32 + 2) {
+        for dx in -(radius as i32 + 2)..=(radius as i32 + 2) {
+            let x = centre_x as i32 + dx;
+            let y = centre_y as i32 + dy;
+            if x < 0 || y < 0 || x as u32 >= canvas.width() || y as u32 >= canvas.height() {
+                continue;
+            }
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            if dist <= radius + 2.0 {
+                canvas.put_pixel(x as u32, y as u32, RING);
+            }
+        }
+    }
+
+    for dy in -(radius as i32)..=(radius as i32) {
+        for dx in -(radius as i32)..=(radius as i32) {
+            let x = centre_x as i32 + dx;
+            let y = centre_y as i32 + dy;
+            if x < 0 || y < 0 || x as u32 >= canvas.width() || y as u32 >= canvas.height() {
+                continue;
+            }
+            if ((dx * dx + dy * dy) as f32).sqrt() <= radius {
+                canvas.put_pixel(x as u32, y as u32, GREEN);
+            }
+        }
+    }
+}
+
+/// 从「打开应用 / 打开文件」动作的 settings 里提取系统图标。
+///
+/// 只在没有显式图片时调用。字段顺序和 [`crate::builtin_actions`] 保持一致：
+/// `exec` → `bundle_path` → `source`（.lnk）→ `path` → `app`。
+fn app_icon_for(instance: &ActionInstance) -> Option<image::DynamicImage> {
+    let path = launch_path(instance)?;
+    let uri = crate::app_icon::icon_data_uri(path)?;
+    let bytes = crate::image_source::resolve_image_bytes(&uri).ok()?;
+    image::load_from_memory(&bytes).ok()
+}
+
+/// 按 `image_scale` 把图片缩放画到画布。
+///
+/// `above_title` 为真时把图标放在上半部分，给底部标题留空间。
+fn draw_picture_at(canvas: &mut RgbaImage, picture: &image::DynamicImage, scale: u8, above_title: bool) {
     let scale = if scale == 0 { 100 } else { scale };
     let factor = (scale.max(10) as f32) / 100.0;
     let target_w = (canvas.width() as f32 * factor).round().max(1.0) as u32;
@@ -117,7 +434,12 @@ fn draw_picture(canvas: &mut RgbaImage, picture: &image::DynamicImage, scale: u8
     let rgba = resized.to_rgba8();
 
     let x_off = (canvas.width() as i64 - target_w as i64) / 2;
-    let y_off = (canvas.height() as i64 - target_h as i64) / 2;
+    let y_off = if above_title {
+        // 图标靠上：留 6% 顶部边距
+        (canvas.height() as f32 * 0.06) as i64
+    } else {
+        (canvas.height() as i64 - target_h as i64) / 2
+    };
 
     for (sx, sy, src) in rgba.enumerate_pixels() {
         let dx = x_off + sx as i64;
@@ -226,9 +548,12 @@ mod tests {
         assert!(uri.starts_with("data:image/jpeg;base64,"));
     }
 
-    /// `show: false` 但有背景色 → 只画背景，不画标题（尊重 show）。
+    /// `show: false` + 有背景色 + 有文字 → 仍要画标题。
+    ///
+    /// 迁移过来的内置动作没有图标，标题是唯一的信息来源。只有「有图」
+    /// 的时候 `show=false` 才意味着「不要文字」。
     #[test]
-    fn hidden_title_is_respected_when_background_exists() {
+    fn hidden_title_is_drawn_when_there_is_no_picture() {
         let with_title = ActionState {
             show: false,
             text: "Magpie".to_owned(),
@@ -244,6 +569,6 @@ mod tests {
 
         let a = render_instance(&instance_with(with_title)).expect("有背景色就该出图");
         let b = render_instance(&instance_with(without_title)).expect("有背景色就该出图");
-        assert_eq!(a, b, "show=false 时不应该画标题");
+        assert_ne!(a, b, "没有图时标题必须画出来");
     }
 }

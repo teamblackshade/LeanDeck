@@ -22,12 +22,17 @@
 //! - **空闲不烧 CPU**：所有轮询都有节流，无设备时直接返回。
 
 pub mod application_watcher;
+pub mod app_icon;
+pub mod app_running;
+pub mod app_window;
 pub mod builtin_actions;
 pub mod built_info;
+pub mod clock;
 pub mod device;
 pub mod device_sleep;
 pub mod encoder_layouts;
 pub mod events;
+pub mod glyphs;
 pub mod image_source;
 pub mod key_render;
 pub mod migrate;
@@ -38,6 +43,7 @@ pub mod power_events;
 pub mod shared;
 pub mod store;
 pub mod ui_sink;
+pub mod weather;
 pub mod zip_extract;
 
 pub use shared::*;

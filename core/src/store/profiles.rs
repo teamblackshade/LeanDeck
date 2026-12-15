@@ -282,6 +282,13 @@ impl DeviceStores {
 		Ok(())
 	}
 
+	/// 只读地取当前选中 profile 名（不触发 store 初始化）。
+	///
+	/// 给渲染层的竞态检查用：那里只能拿读锁，不能 `&mut self`。
+	pub fn selected_profile_of(&self, device: &str) -> Option<String> {
+		self.stores.get(device).map(|s| s.value.selected_profile.clone())
+	}
+
 	/// 取某个 profile 所在页组的翻页顺序；没有记录时退回「磁盘上所有 profile」。
 	pub fn page_order(&mut self, device: &str, current: &str) -> Result<Vec<String>, anyhow::Error> {
 		let _ = self.get_selected_profile(device)?;
@@ -296,6 +303,21 @@ impl DeviceStores {
 
 		Ok(get_device_profiles(device)?)
 	}
+
+	/// 只查页组，不 fallback 到「全部 profile」。
+	///
+	/// GUI 的页切换器用这个：不在任何页组里的 profile（文件夹子页）
+	/// 应该返回空，而不是列出全部 profile 让人困惑。
+	pub fn page_group(&mut self, device: &str, current: &str) -> Result<Vec<String>, anyhow::Error> {
+		let _ = self.get_selected_profile(device)?;
+		Ok(self
+			.stores
+			.get(device)
+			.and_then(|s| s.value.page_groups.get(current))
+			.cloned()
+			.unwrap_or_default())
+	}
+
 }
 
 pub fn get_device_profiles(device: &str) -> Result<Vec<String>, anyhow::Error> {

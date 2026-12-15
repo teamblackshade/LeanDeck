@@ -68,7 +68,6 @@ async fn send_to_plugin(plugin: &str, data: &impl Serialize) -> Result<(), anyho
 	if let Some(socket) = socket {
 		let mut guard = socket.lock().await;
 		guard.send(message).await?;
-		// `send` 在某些实现里只写缓冲，必须显式 flush 才会真正发到对端。
 		guard.flush().await?;
 	} else {
 		super::PLUGIN_QUEUES

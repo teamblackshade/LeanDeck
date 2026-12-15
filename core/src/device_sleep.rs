@@ -12,6 +12,18 @@ static COMPUTER_LOCKED: AtomicBool = AtomicBool::new(false);
 
 static SLEEPING_DEVICES: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
 
+/// 刚熄屏的「静默期」。
+///
+/// 按下熄屏键 → 熄屏 → **松手**会触发 `key_up`，而 `key_up` 也会调
+/// `note_activity` 唤醒设备。按下和松手只隔几十毫秒，用户看到的就是
+/// 「闪一下又亮回来」。
+///
+/// 这里记下熄屏时刻，静默期内的按键事件全部忽略。
+static QUIET_UNTIL: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
+
+/// 熄屏后的静默时长。要盖住「松手」这一次事件。
+const SLEEP_QUIET: Duration = Duration::from_millis(700);
+
 pub fn is_device_sleeping(device: &str) -> bool {
 	SLEEPING_DEVICES.contains_key(device)
 }
@@ -47,8 +59,31 @@ pub async fn note_activity(device: &str) -> Result<bool, anyhow::Error> {
 		return Ok(true);
 	}
 
+	// 刚熄屏的静默期内，任何按键事件都忽略。
+	//
+	// 关键：熄屏键的 `key_up`（松手）也会走到这里。如果不挡，
+	// 按下熄屏 → 松手唤醒，屏幕只会闪一下。
+	if let Some(until) = QUIET_UNTIL.get(device).map(|t| *t.value())
+		&& Instant::now() < until
+	{
+		return Ok(true);
+	}
+
 	LAST_ACTIVITY.insert(device.to_owned(), Instant::now());
-	wake_device(device).await
+
+	// 返回 true = 「这次按键只用来唤醒，不要触发动作」。
+	//
+	// Elgato 官方就是这个行为：熄屏状态下按第一下只是把屏幕点亮，
+	// 不会顺手把那个键按下去。否则用户想唤醒时反而误触了应用。
+	let woke = wake_device(device).await?;
+	if woke {
+		// 唤醒后必须让插件重画，否则屏幕亮了但插件键还是黑的。
+		if let Err(error) = repaint_after_wake(device).await {
+			log::warn!("唤醒后重绘失败: {error}");
+		}
+	}
+
+	Ok(woke)
 }
 
 pub fn deregister_device(device: &str) {
@@ -57,8 +92,20 @@ pub fn deregister_device(device: &str) {
 }
 
 pub async fn sleep_device(device: String) -> Result<(), anyhow::Error> {
+	// 顺序很重要：**先**标记为休眠，再清屏。
+	//
+	// 反过来的话，`clear_screen` 和标记之间会有一个窗口期，时钟 ticker
+	// 或插件 setImage 可能插进来把屏幕重新点亮。先标记能让所有渲染
+	// （push_key / render_profile）立刻短路。
+	SLEEPING_DEVICES.insert(device.clone(), ());
+
+	// 静默期：挡住紧接着到来的「松手」事件。
+	QUIET_UNTIL.insert(device.clone(), Instant::now() + SLEEP_QUIET);
+
+	crate::events::outbound::devices::clear_screen(device.clone()).await?;
 	crate::events::outbound::devices::set_device_brightness(&device, 0).await?;
-	SLEEPING_DEVICES.insert(device, ());
+
+	log::info!("设备 {device} 已熄屏");
 	Ok(())
 }
 
@@ -92,6 +139,13 @@ pub async fn wake_device(device: &str) -> Result<bool, anyhow::Error> {
 	}
 
 	Ok(false)
+}
+
+/// 唤醒后重绘。
+///
+/// `render_profile` 本身已经会通知插件重画它们的键，所以这里直接调它。
+pub async fn repaint_after_wake(device: &str) -> Result<(), anyhow::Error> {
+	crate::renderer::render_profile(device).await
 }
 
 pub async fn update_sleep_when_computer_locked(enabled: bool) -> Result<(), anyhow::Error> {

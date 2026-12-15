@@ -66,6 +66,14 @@ pub async fn execute(instance: &crate::shared::ActionInstance) -> anyhow::Result
 			brightness_key(&instance.context, settings).await?;
 			Ok(true)
 		}
+		"com.elgato.streamdeck.multiactions.delay" => {
+			// 宏里的「等待」步骤。`delay` 是毫秒。
+			let ms = settings.get("delay").and_then(|v| v.as_u64()).unwrap_or(0);
+			if ms > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+			}
+			Ok(true)
+		}
 		"com.elgato.streamdeck.system.sleep" => {
 			crate::device_sleep::sleep_device(instance.context.device.clone()).await?;
 			Ok(true)
@@ -79,10 +87,12 @@ pub async fn execute(instance: &crate::shared::ActionInstance) -> anyhow::Result
 			Ok(true)
 		}
 		"com.elgato.streamdeck.page.next" => {
+			log::info!("翻页：下一页（设备 {}）", instance.context.device);
 			crate::events::frontend::profiles::switch_page(instance.context.device.clone(), 1).await?;
 			Ok(true)
 		}
 		"com.elgato.streamdeck.page.previous" => {
+			log::info!("翻页：上一页（设备 {}）", instance.context.device);
 			crate::events::frontend::profiles::switch_page(instance.context.device.clone(), -1).await?;
 			Ok(true)
 		}
@@ -256,19 +266,115 @@ fn open_path(settings: &serde_json::Value) -> anyhow::Result<()> {
 	Ok(())
 }
 
-fn open_app(settings: &serde_json::Value) -> anyhow::Result<()> {
-	// Elgato 用 "path" 存 exe 路径；有的版本用 "app"
+/// 判断一个 UUID 是否属于「打开应用」。
+///
+/// 这类动作要区分短按/长按，所以按键时序由 `keypad` 控制，
+/// 不能像其他内置动作那样按下即执行。
+pub fn is_open_app(uuid: &str) -> bool {
+	uuid == "com.elgato.streamdeck.system.openapp"
+}
+
+/// 处理一次「打开应用」按键。
+///
+/// - 短按：应用没启动就启动；已在运行就切到前台并给焦点
+///   （settings 里的 `bring_to_front`，Elgato 默认开启）
+/// - 长按：强制退出该应用（settings 里的 `long_press: "quit"`）
+///
+/// 这两个行为是 Elgato 官方按键的默认交互，用户每天都用。
+pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool) -> anyhow::Result<()> {
+	let settings = &instance.settings;
 	let path = settings
-		.get("path")
+		.get("exec")
+		.or_else(|| settings.get("bundle_path"))
+		.or_else(|| settings.get("source"))
+		.or_else(|| settings.get("path"))
+		.or_else(|| settings.get("app"))
+		.and_then(|v| v.as_str())
+		.map(strip_quotes)
+		.filter(|s| !s.is_empty());
+
+	let Some(path) = path else {
+		log::warn!("openapp 没有可用的启动路径: {settings}");
+		return Ok(());
+	};
+
+	let want_quit = settings
+		.get("long_press")
+		.and_then(|v| v.as_str())
+		.map(|s| s.eq_ignore_ascii_case("quit"))
+		.unwrap_or(true);
+
+	if long_press {
+		if want_quit {
+			let killed = crate::app_window::force_quit(path);
+			if killed == 0 {
+				log::debug!("长按退出：{path} 当前没有在运行");
+			}
+		}
+		return Ok(());
+	}
+
+	// 短按：已经在跑就切前台，否则启动。
+	if crate::app_running::is_running(path) {
+		let bring_to_front = settings.get("bring_to_front").and_then(|v| v.as_bool()).unwrap_or(true);
+		if bring_to_front && crate::app_window::activate(path) {
+			return Ok(());
+		}
+		// 切前台失败（窗口还没建好等）就退回「再启动一次」，
+		// 对多数应用相当于把自己唤到前台。
+	}
+
+	open_app(settings)
+}
+
+fn open_app(settings: &serde_json::Value) -> anyhow::Result<()> {
+	// Elgato 的 `Open Application` 在 Windows 上存的是这几个字段：
+	//
+	//   exec        —— 真正要启动的 exe
+	//   bundle_path —— 同上，但用正斜杠
+	//   source      —— 开始菜单里的 .lnk 快捷方式
+	//   path / app  —— 老版本或手写配置才会出现
+	//
+	// 早期实现只读 path/app，而迁移过来的数据一个都没有，于是静默返回
+	// Ok(()) 什么也不做——「快捷启动全都没功能」就是这个原因。
+	let path = settings
+		.get("exec")
+		.or_else(|| settings.get("bundle_path"))
+		.or_else(|| settings.get("source"))
+		.or_else(|| settings.get("path"))
 		.or_else(|| settings.get("app"))
 		.and_then(|v| v.as_str());
 
-	if let Some(path) = path {
-		let path = strip_quotes(path);
-		if !path.is_empty() {
-			let _ = open::that_detached(path);
-		}
+	let Some(path) = path else {
+		log::warn!("openapp 没有可用的启动路径: {settings}");
+		return Ok(());
+	};
+
+	let path = strip_quotes(path);
+	if path.is_empty() {
+		return Ok(());
 	}
+
+	// 带参数的启动：`args` 是用户填的额外命令行参数。
+	let args = settings
+		.get("args")
+		.and_then(|v| v.as_str())
+		.map(strip_quotes)
+		.unwrap_or_default();
+
+	let result = if args.is_empty() {
+		open::that_detached(path)
+	} else {
+		std::process::Command::new(path)
+			.args(args.split_whitespace())
+			.spawn()
+			.map(|_| ())
+	};
+
+	if let Err(error) = result {
+		log::warn!("openapp 启动 {path} 失败: {error}");
+	}
+
 	Ok(())
 }
 
@@ -339,6 +445,9 @@ async fn open_child_profile(context: &ActionContext, settings: &serde_json::Valu
 	if uuid.is_empty() {
 		return Ok(());
 	}
-	crate::events::frontend::profiles::set_selected_profile(context.device.clone(), uuid.to_owned()).await?;
+
+	// 必须走 navigate_to_profile 而不是 set_selected_profile：
+	// 前者会把当前 profile 压进导航栈，子页里的「返回上级」才能工作。
+	crate::events::frontend::profiles::navigate_to_profile(context.device.clone(), uuid.to_owned()).await?;
 	Ok(())
 }

@@ -97,6 +97,7 @@ pub async fn set_title(event: ContextAndPayloadEvent<SetTitlePayload>) -> Result
 }
 
 pub async fn set_image(mut event: ContextAndPayloadEvent<SetImagePayload>) -> Result<(), anyhow::Error> {
+
 	let mut locks = acquire_locks_mut().await;
 
 	let updated = {

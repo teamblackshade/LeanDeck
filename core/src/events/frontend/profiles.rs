@@ -5,6 +5,14 @@ use crate::store::profiles::{PROFILE_STORES, acquire_locks_mut, get_device_profi
 pub fn get_profiles(device: &str) -> Result<Vec<String>, Error> {
 	Ok(get_device_profiles(device)?)
 }
+
+/// 取某个 profile 所在页组的兄弟页顺序（含自己）。
+///
+/// GUI 的页切换器用它。不在任何页组里（比如文件夹子页）时返回空。
+pub async fn get_page_group(device: &str, profile: &str) -> Vec<String> {
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	stores.page_group(device, profile).unwrap_or_default()
+}
 pub async fn get_selected_profile(device: String) -> Result<crate::shared::Profile, Error> {
 	let mut locks = acquire_locks_mut().await;
 	if !DEVICES.contains_key(&device) {
@@ -75,8 +83,11 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	drop(locks);
 
 	// 切换 profile 后必须重新渲染，否则设备会停在上一个 profile 的画面上。
-	// 上游 issue #518 描述的就是这个症状（切太快时设备全黑）。
-	crate::renderer::render_profile(&device).await.ok();
+	//
+	// 这里不能直接 `render_profile`：它跳过插件键（避免覆盖插件推的图），
+	// 而插件此时可能还没收到 `willAppear`，屏幕就停在清屏后的全黑状态。
+	// 所以先让插件重画，再补内置动作。
+	crate::device_sleep::repaint_after_wake(&device).await.ok();
 
 	Ok(())
 }
