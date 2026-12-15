@@ -117,54 +117,23 @@ impl ActionEditor {
         }
         ui.separator();
 
-        // 按钮行放进底部的 `TopBottomPanel`，而不是排在正文后面。
+        // 先量出按钮行要占多高，正文才能把自己限制在剩下的空间里。
         //
-        // 正文用 `ScrollArea` 且 `auto_shrink([false, false])`，它会吃掉所有剩余高度；
-        // 按钮排在它后面就会被挤到面板下沿之外（实测内容高 955、面板只有 898），
-        // 用户根本点不到「应用」——面板里唯一能保存的入口。先把底部区域占下来，
-        // 正文就只能在上方滚动。
-        let mut outcome = EditorOutcome::None;
-        egui::TopBottomPanel::bottom("editor_actions").show_inside(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.dirty && self.json_error.is_none(),
-                        egui::Button::new("应用"),
-                    )
-                    .clicked()
-                {
-                    self.dirty = false;
-                    outcome = EditorOutcome::Apply;
-                }
-                if ui
-                    .add_enabled(self.dirty, egui::Button::new("放弃"))
-                    .clicked()
-                {
-                    self.instance.settings = self.original.clone();
-                    // 文本框也要一起回滚：只还原 settings 会让面板显示一份用户已经
-                    // 放弃的 JSON，下一次编辑又把它写回去，「放弃」就等于没放弃。
-                    self.json_text = serde_json::to_string_pretty(&self.original).unwrap_or_default();
-                    self.json_error = None;
-                    self.dirty = false;
-                    outcome = EditorOutcome::Discard;
-                }
-                if self.dirty {
-                    ui.label(egui::RichText::new("● 未保存").small().color(egui::Color32::from_rgb(230, 170, 60)));
-                } else if let Some(p) = &self.schema_path {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "schema: {}",
-                            p.file_name().unwrap_or_default().to_string_lossy()
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                } else {
-                    ui.label(egui::RichText::new("无 schema").small().weak());
-                }
-            });
-        });
+        // 为什么不用 `TopBottomPanel::bottom(..).show_inside(ui, ..)`：在
+        // `SidePanel` 里调用它时，它拿到的是已经排布过的 `ui`，分配到的底部
+        // 区域会落在这个 `ui` 的可见区之外（实测按钮整行跑到面板下沿以下，
+        // 用户看不到也点不到）。这里改成先算高度、再让正文自己收窄，
+        // 不依赖面板的高度协商。
+        //
+        // 余量：按钮行本身 + 它前后的间距 + `ScrollArea` 的滚动条与内边距。
+        // 实测无 schema 分支（一整块 JSON 文本框）在 `max_height` 收到
+        // `available - 行高 - 间距` 时仍会溢 4px——`ScrollArea` 的滚动条和
+        // 内边距不在 `max_height` 里算。多留 24px 兜底：估小了正文少一行，
+        // 估大了按钮就看不见。
+        let action_row_height = ui.spacing().interact_size.y
+            + ui.spacing().item_spacing.y * 3.0
+            + 24.0;
+        let body_height = (ui.available_height() - action_row_height).max(60.0);
 
         let mut changed = false;
 
@@ -183,6 +152,7 @@ impl ActionEditor {
                 egui::ScrollArea::vertical()
                     .id_salt("editor_scroll")
                     .auto_shrink([false, false])
+                    .max_height(body_height)
                     .show(ui, |ui| {
                         if crate::schema_form::render(ui, &schema, &mut settings)
                             == crate::schema_form::Edit::Changed
@@ -248,6 +218,7 @@ impl ActionEditor {
                 egui::ScrollArea::vertical()
                     .id_salt("editor_raw")
                     .auto_shrink([false, false])
+                    .max_height(body_height)
                     .show(ui, |ui| {
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.json_text)
@@ -268,6 +239,52 @@ impl ActionEditor {
                     });
             }
         }
+
+        // 按钮行在正文之后画。
+        //
+        // 正文已经被 `max_height(body_height)` 收窄，所以这里一定还有空间。
+        // 把 `outcome` 的赋值放在最后不影响语义：它只在这一帧结束时被读。
+        let mut outcome = EditorOutcome::None;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    self.dirty && self.json_error.is_none(),
+                    egui::Button::new("应用"),
+                )
+                .clicked()
+            {
+                self.dirty = false;
+                outcome = EditorOutcome::Apply;
+            }
+            if ui
+                .add_enabled(self.dirty, egui::Button::new("放弃"))
+                .clicked()
+            {
+                self.instance.settings = self.original.clone();
+                // 文本框也要一起回滚：只还原 settings 会让面板显示一份用户已经
+                // 放弃的 JSON，下一次编辑又把它写回去，「放弃」就等于没放弃。
+                self.json_text = serde_json::to_string_pretty(&self.original).unwrap_or_default();
+                self.json_error = None;
+                self.dirty = false;
+                outcome = EditorOutcome::Discard;
+            }
+            if self.dirty {
+                ui.label(egui::RichText::new("● 未保存").small().color(egui::Color32::from_rgb(230, 170, 60)));
+            } else if let Some(p) = &self.schema_path {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "schema: {}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else {
+                ui.label(egui::RichText::new("无 schema").small().weak());
+            }
+        });
 
         outcome
     }
@@ -346,8 +363,6 @@ mod tests {
         ));
         let mut avail = egui::Rect::NOTHING;
         let mut content = egui::Rect::NOTHING;
-        // `TopBottomPanel` 的高度取自上一帧（`PanelState`），所以首帧必然偏小、正文会多占
-        // 几像素。真实程序每帧都跑，量稳定态才说明用户看到的布局，故连跑三帧取最后一帧。
         for _ in 0..3 {
             let _ = ctx.run(raw.clone(), |ctx| {
                 egui::SidePanel::right("probe")
@@ -362,17 +377,43 @@ mod tests {
         (avail, content)
     }
 
+    /// 构造一个**没有** schema 的编辑器。
+    ///
+    /// 这条分支必须单独测：没有 schema 时正文是一整块 JSON 文本框，
+    /// 比有 schema 时高得多，按钮最容易在这一支被挤出去。实际程序里
+    /// 出问题的正是这一支。
+    fn editor_without_schema() -> ActionEditor {
+        let inst: ActionInstance = serde_json::from_value(serde_json::json!({
+            "action": { "Name": "Hotkey", "UUID": "com.elgato.streamdeck.system.hotkey", "States": [] },
+            "context": "d.p.Keypad.7.0",
+            "states": [],
+            "current_state": 0,
+            "settings": { "Hotkeys": [ { "NativeCode": 42 } ] }
+        }))
+        .unwrap();
+        let mut ed = ActionEditor::new(inst, None);
+        ed.schema = None;
+        ed
+    }
+
     #[test]
     fn buttons_stay_inside_the_panel() {
-        // 正文的 ScrollArea 是 `auto_shrink([false, false])`，会吃掉所有剩余高度。
-        // 按钮行曾经排在它后面，于是被挤出面板下沿、根本点不到——这个测试就是
-        // 钉住「保存入口必须可见」这条，防止有人把按钮挪回正文末尾。
-        let mut ed = editor_with_schema();
-        let (avail, content) = run_editor(&mut ed);
-        assert!(
-            avail.contains_rect(content),
-            "面板内容溢出，按钮可能被裁掉: avail={avail:?} content={content:?}"
-        );
+        // 正文的 ScrollArea 会吃掉所有剩余高度，按钮行排在它后面时会被挤出
+        // 面板下沿、根本点不到——这个测试钉住「保存入口必须可见」。
+        //
+        // 两支都要测。没有 schema 时正文是一整块 JSON 文本框，比有 schema
+        // 时高得多；实际程序里按钮消失的正是这一支，只测有 schema 的分支
+        // 会让这个 bug 整个漏过去。
+        for (label, mut ed) in [
+            ("有 schema", editor_with_schema()),
+            ("无 schema", editor_without_schema()),
+        ] {
+            let (avail, content) = run_editor(&mut ed);
+            assert!(
+                avail.contains_rect(content),
+                "{label}: 面板内容溢出，按钮被裁掉: avail={avail:?} content={content:?}"
+            );
+        }
     }
 
     #[test]
