@@ -286,7 +286,6 @@ fn value_to_label(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
 
     /// 枚举 schema 应能识别 anyOf-of-const（Elgato 常用写法）。
