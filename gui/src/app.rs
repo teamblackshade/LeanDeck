@@ -305,24 +305,32 @@ impl LeanDeckApp {
 
     // ─────────────────────────── 纹理 ───────────────────────────
 
-    /// 从 data URI 或文件路径取纹理，带 LRU 上限。
-    fn texture(&mut self, ctx: &egui::Context, source: &str) -> Option<egui::TextureHandle> {
-        if source.is_empty() {
-            return None;
-        }
-        if let Some(t) = self.textures.get(source) {
+    /// 取一个键面纹理。
+    ///
+    /// 走 core 的 [`leandeck_core::key_render::render_canvas_cached`]，和硬件
+    /// 用的是**同一套渲染**——应用图标、功能键矢量图标、运行绿点、时钟天气
+    /// 在 GUI 和 Stream Deck 上长得完全一样。
+    ///
+    /// 纹理按内容签名缓存：签名不变就直接复用，不重建纹理。
+    fn key_texture(&mut self, ctx: &egui::Context, inst: &ActionInstance) -> Option<egui::TextureHandle> {
+        let rendered = leandeck_core::key_render::render_canvas_cached(inst)?;
+
+        // 签名里已经含了设备/页/键位，直接当纹理键用。
+        if let Some(t) = self.textures.get(&rendered.signature) {
             return Some(t.clone());
         }
 
-        let img = decode_source(source)?;
+        let size = [rendered.canvas.width() as usize, rendered.canvas.height() as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, rendered.canvas.as_raw());
+
         let handle = ctx.load_texture(
-            format!("tex{}", self.texture_order.len()),
-            img,
+            format!("key{}", self.texture_order.len()),
+            image,
             egui::TextureOptions::LINEAR,
         );
 
-        self.textures.insert(source.to_owned(), handle.clone());
-        self.texture_order.push(source.to_owned());
+        self.textures.insert(rendered.signature.clone(), handle.clone());
+        self.texture_order.push(rendered.signature);
 
         while self.texture_order.len() > TEXTURE_LIMIT {
             let victim = self.texture_order.remove(0);
@@ -630,23 +638,21 @@ impl LeanDeckApp {
                         ui.painter().rect_filled(rect, 8.0, bg);
 
                         if let Some(inst) = slot {
-                            if let Some(src) = key_image_source(inst) {
-                                if let Some(tex) = self.texture(&ctx, &src) {
-                                    let size = tex.size_vec2();
-                                    let scale =
-                                        (rect.width() / size.x).min(rect.height() / size.y);
-                                    let draw =
-                                        egui::Rect::from_center_size(rect.center(), size * scale);
-                                    ui.painter().image(
-                                        tex.id(),
-                                        draw,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::WHITE,
-                                    );
-                                }
+                            if let Some(tex) = self.key_texture(&ctx, inst) {
+                                let size = tex.size_vec2();
+                                let scale =
+                                    (rect.width() / size.x).min(rect.height() / size.y);
+                                let draw =
+                                    egui::Rect::from_center_size(rect.center(), size * scale);
+                                ui.painter().image(
+                                    tex.id(),
+                                    draw,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
                             }
                         } else {
                             ui.painter().text(
@@ -1341,44 +1347,6 @@ impl eframe::App for LeanDeckApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
     }
-}
-
-/// 取一个实例当前应显示的图片来源（data URI 或文件路径）。
-fn key_image_source(inst: &ActionInstance) -> Option<String> {
-    let state = inst
-        .states
-        .get(inst.current_state as usize)
-        .or_else(|| inst.states.first())?;
-
-    if let Some(over) = &state.image_override {
-        if !over.is_empty() {
-            return Some(over.clone());
-        }
-    }
-    if state.image.is_empty() {
-        None
-    } else {
-        Some(state.image.clone())
-    }
-}
-
-/// 解码 data URI 或本地图片文件。
-fn decode_source(source: &str) -> Option<egui::ColorImage> {
-    let bytes = if source.starts_with("data:") {
-        let (_, b64) = source.split_once(',')?;
-        use base64::Engine;
-        base64::engine::general_purpose::STANDARD.decode(b64).ok()?
-    } else {
-        // SVG 需要额外渲染器，直接跳过（只在动作库图标里出现）
-        if source.to_lowercase().ends_with(".svg") {
-            return None;
-        }
-        std::fs::read(source).ok()?
-    };
-
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
 /// 装中文字体（egui 自带字体没有 CJK）。

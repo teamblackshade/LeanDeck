@@ -24,11 +24,163 @@ use crate::shared::ActionInstance;
 /// 像没通电。这个值接近 Elgato 官方默认键面的观感。
 const DEFAULT_KEY_BACKGROUND: Rgba<u8> = Rgba([38, 38, 38, 255]);
 
+/// 渲染缓存上限。
+///
+/// 32 键的板子最多 32 条，加几个 profile 也就一百多条，512 足够。
+/// 每条缓存是一张 144×144 的 RGBA，约 83 KB，512 条上限约 42 MB——
+/// 实际上到不了，因为按「键位 + 内容签名」分条，同一键改内容会覆盖。
+const RENDER_CACHE_LIMIT: usize = 512;
+
+/// 渲染缓存：`键位+签名` → 画布。
+///
+/// ## 为什么需要
+///
+/// [`render_canvas`] 一次要做：解码图片、Lanczos 缩放、文字光栅化、
+/// （时钟还要取天气）、编码。硬件只在「键面变了」的时候调一次，没问题。
+/// 但 GUI 是**每帧**重绘，60 帧/秒 × 32 键 = 每秒近两千次，会把界面拖死。
+///
+/// 所以缓存一层：内容签名不变就直接复用上一帧的画布。存 `Arc` 是为了让
+/// GUI 和缓存共享同一份像素，不用每帧克隆 83 KB × 32。
+static RENDER_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<RgbaImage>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 缓存条目数到这个值就整体清空重建。
+///
+/// 比实现 LRU 简单，而重建一次最多也就几十张图。取上限的两倍，避免
+/// 每次刚满就清，造成频繁重建。
+const RENDER_CACHE_HARD_LIMIT: usize = RENDER_CACHE_LIMIT * 2;
+
+/// 一张渲染好的键面，带它的内容签名。
+///
+/// GUI 用 `signature` 当纹理缓存的键：签名不变就不用重建纹理。
+pub struct RenderedKey {
+    pub signature: String,
+    pub canvas: std::sync::Arc<RgbaImage>,
+}
+
+/// 这个实例当前该长什么样，用一串短字符串概括。
+///
+/// 只要签名不变，画出来的图就一定不变。签名覆盖所有会影响像素的输入：
+/// 当前状态、图片、文字、颜色、字号、对齐、设置，以及**动态内容的时间戳**
+/// （时钟、运行绿点）。
+///
+/// 天气不参与签名：它有自己的 600 秒缓存，而且由后台 ticker 触发重画，
+/// 不需要 GUI 这边感知。
+fn render_signature(instance: &ActionInstance) -> String {
+    use std::fmt::Write as _;
+
+    let mut sig = String::with_capacity(128);
+    let _ = write!(
+        sig,
+        "{}|{}|{}|",
+        instance.context.device, instance.context.profile, instance.context.position
+    );
+
+    // 时钟：动态内容。
+    //
+    // 这里**不能**调 `clock::face` 再拿 `face.time` 当签名——那要算时区、
+    // 查天气，每次签名都要几十微秒，32 键 × 60 帧就白白烧掉几十毫秒。
+    // 直接用「当前时间戳的档位」更便宜，效果一样：
+    // - 显示秒 → 按秒分档，每档重画一次
+    // - 冒号闪烁 → 按 2 秒分档（闪烁的周期就是 2 秒）
+    // - 其余 → 按分钟分档
+    if is_clock(instance) {
+        let settings = crate::clock::ClockSettings::from_settings(&instance.settings);
+        let now = chrono::Utc::now().timestamp();
+        let tick = if settings.show_seconds {
+            1
+        } else if settings.flash_colons {
+            2
+        } else {
+            60
+        };
+        let _ = write!(sig, "clock|{}|{now}|", instance.settings);
+        let _ = write!(sig, "t{}", now / tick);
+        return sig;
+    }
+
+    let _ = write!(sig, "{}|{}|", instance.action.uuid, instance.current_state);
+
+    if let Some(state) = instance
+        .states
+        .get(instance.current_state as usize)
+        .or_else(|| instance.states.first())
+    {
+        let _ = write!(
+            sig,
+            "{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|",
+            state.image,
+            state.image_override,
+            state.image_scale,
+            state.background_colour,
+            state.text,
+            state.text_override,
+            state.show,
+            state.colour,
+            state.stroke_colour,
+            state.alignment,
+            state.family,
+            state.style,
+            state.size.0,
+            state.stroke_size.0,
+            state.underline,
+            state.name,
+        );
+    }
+
+    // 设置会影响图标识别（截图/语音输入靠 Hotkeys 判断）和启动路径。
+    let _ = write!(sig, "{}|", instance.settings);
+
+    // 运行绿点：进程状态变了必须重画。
+    if let Some(path) = launch_path(instance) {
+        let _ = write!(sig, "{}|{}", path, crate::app_running::is_running(path));
+    }
+
+    sig
+}
+
+/// 带缓存的画布渲染。
+///
+/// GUI 每帧调用这个，硬件走 [`render_instance`]。两者画出来的像素完全
+/// 一致——GUI 用同一份画布，只是不经过 JPEG 编码。
+pub fn render_canvas_cached(instance: &ActionInstance) -> Option<RenderedKey> {
+    let signature = render_signature(instance);
+
+    if let Ok(cache) = RENDER_CACHE.lock()
+        && let Some(canvas) = cache.get(&signature)
+    {
+        return Some(RenderedKey {
+            signature,
+            canvas: canvas.clone(),
+        });
+    }
+
+    let canvas = std::sync::Arc::new(render_canvas(instance)?);
+
+    if let Ok(mut cache) = RENDER_CACHE.lock() {
+        if cache.len() >= RENDER_CACHE_HARD_LIMIT {
+            cache.clear();
+        }
+        cache.insert(signature.clone(), canvas.clone());
+    }
+
+    Some(RenderedKey { signature, canvas })
+}
+
 /// 把实例当前状态渲染成 data URI。
 ///
 /// 返回 `None` 表示这个实例没有任何可画的内容（连背景色都没有），
 /// 调用方应该清空该键而不是画一张黑图。
 pub fn render_instance(instance: &ActionInstance) -> Option<String> {
+    render_canvas(instance).map(|canvas| render::to_data_uri(&canvas))
+}
+
+/// 把实例当前状态渲染成像素画布。
+///
+/// 硬件走 [`render_instance`]（要 JPEG data URI），GUI 走这里直接拿像素
+/// 建纹理——省掉一次 JPEG 编码再解码的往返，也保证两边画面**完全一致**。
+pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     let state = instance
         .states
         .get(instance.current_state as usize)
@@ -205,7 +357,7 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
         draw_status_dot(&mut canvas);
     }
 
-    Some(render::to_data_uri(&canvas))
+    Some(canvas)
 }
 
 /// 取出「打开应用」动作的启动路径，供图标和绿点共用。
@@ -258,7 +410,7 @@ fn is_clock(instance: &ActionInstance) -> bool {
 /// - 背景：天气图（天空渐变 + 天气图标），没配地名时用深灰底
 /// - 前景：大号时间
 /// - 底部：星期 + 日期
-fn render_clock(instance: &ActionInstance) -> String {
+fn render_clock(instance: &ActionInstance) -> RgbaImage {
     let settings = crate::clock::ClockSettings::from_settings(&instance.settings);
     let now = chrono::Utc::now();
     let face = crate::clock::face(&settings, now);
@@ -368,7 +520,7 @@ fn render_clock(instance: &ActionInstance) -> String {
     // 记录这次画的是哪一分钟，后台据此判断是否需要重画。
     crate::clock::mark_drawn(instance, &settings, now);
 
-    render::to_data_uri(&canvas)
+    canvas
 }
 
 /// 在键面右上角画一个绿色状态点。

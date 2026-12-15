@@ -76,6 +76,11 @@ struct Cache {
     place: String,
     value: Option<Snapshot>,
     fetched: Option<Instant>,
+    /// 是否已有后台线程在拉取。
+    ///
+    /// 没有这个标记，每个 GUI 帧都会因为「缓存还没填上」而再起一个线程，
+    /// 一秒钟能起六十个 HTTP 请求。
+    fetching: bool,
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
@@ -83,44 +88,67 @@ static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
         place: String::new(),
         value: None,
         fetched: None,
+        fetching: false,
     })
 });
 
 /// 取当前天气。返回缓存值；过期才真的发请求。
 ///
 /// `place` 变化时立即重新拉取。
+///
+/// ## 为什么可能返回 `None`
+///
+/// 首次调用、或者缓存过期时，这里**不会**同步等 HTTP——那会让调用方
+/// 卡住好几秒。GUI 是每帧调用的，一次卡顿就是整个界面冻结。
+///
+/// 所以：有缓存就返回缓存（哪怕已过期，先顶着用）；没有缓存就立刻返回
+/// `None`，同时在后台起一个线程去拉，拉到了下一次调用就有了。
+///
+/// 硬件那边由后台 ticker 驱动重画，所以「晚一两秒才出天气」用户看不到。
 pub fn current(place: &str) -> Option<Snapshot> {
     let place = place.trim();
     if place.is_empty() {
         return None;
     }
 
-    let (need_fetch, cached) = {
+    let (need_fetch, cached, already_fetching) = {
         let Ok(cache) = CACHE.lock() else {
             return None;
         };
         let same_place = cache.place == place;
         let stale = cache.fetched.is_none_or(|t| t.elapsed() >= REFRESH);
-        (same_place && stale || !same_place, cache.value.clone())
+        (same_place && stale || !same_place, cache.value.clone(), cache.fetching)
     };
 
     if !need_fetch {
         return cached;
     }
 
-    // 请求可能耗时几秒，不要在持锁时做。
-    let fetched = fetch(place);
-
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.place = place.to_owned();
-        cache.fetched = Some(Instant::now());
-        if fetched.is_some() {
-            cache.value = fetched.clone();
-        }
+    // 已经有线程在拉了，别重复发。
+    if already_fetching {
+        return cached;
     }
 
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.fetching = true;
+    }
+
+    let place_owned = place.to_owned();
+    std::thread::spawn(move || {
+        let fetched = fetch(&place_owned);
+
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.place = place_owned;
+            cache.fetched = Some(Instant::now());
+            cache.fetching = false;
+            if fetched.is_some() {
+                cache.value = fetched;
+            }
+        }
+    });
+
     // 拉取失败时退回旧值，总比什么都没有强。
-    fetched.or(cached)
+    cached
 }
 
 /// 向 Open-Meteo 查一次天气。
