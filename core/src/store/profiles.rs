@@ -389,6 +389,31 @@ pub static PROFILE_STORES: LazyLock<RwLock<ProfileStores>> = LazyLock::new(|| Rw
 /// A singleton object to manage Store instances for device configurations.
 pub static DEVICE_STORES: LazyLock<RwLock<DeviceStores>> = LazyLock::new(|| RwLock::new(DeviceStores { stores: HashMap::new() }));
 
+/// 「设备 → 当前选中页」的无锁镜像。
+///
+/// `still_on_selected_profile` 需要在不拿锁的情况下判断「这格还是当前页的吗」，
+/// 因为切页期间 `DEVICE_STORES` 的写锁会被 `set_selected_profile` 长期持有，
+/// `try_read()` 必然失败。原来失败就 `return true`（放行），于是旧页插件在
+/// 切页瞬间推回来的封面被写到了新页上——表现就是「2↔3 切页后几格残留封面」。
+///
+/// 这里用独立的 `Mutex<HashMap>` 而不是原子量：值是页名（字符串），
+/// 原子量放不下。锁只在读/写这一张小表时短暂持有，不与 profile 存储的
+/// 大锁竞争，所以不会造成同样的饥饿。
+pub static SELECTED_PAGES: LazyLock<std::sync::RwLock<HashMap<String, String>>> =
+	LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// 更新无锁镜像。切页成功时由 `set_selected_profile` 调用。
+pub fn remember_selected_page(device: &str, profile: &str) {
+	if let Ok(mut map) = SELECTED_PAGES.write() {
+		map.insert(device.to_owned(), profile.to_owned());
+	}
+}
+
+/// 读无锁镜像。未记录时返回 `None`。
+pub fn remembered_selected_page(device: &str) -> Option<String> {
+	SELECTED_PAGES.read().ok()?.get(device).cloned()
+}
+
 pub struct Locks<'a> {
 	#[allow(dead_code)]
 	pub device_stores: RwLockReadGuard<'a, DeviceStores>,

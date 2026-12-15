@@ -60,8 +60,8 @@ pub async fn push_key(context: &Context, image: Option<String>) {
     //
     // 硬件层只认 device + position，不认 profile，所以必须在这里挡。
     if !still_on_selected_profile(context) {
-        log::debug!(
-            "丢弃过期的键面推送: {} position={}（当前页已不是 {}）",
+        log::info!(
+            "丢弃过期的键面推送: {} position={} 推送来自 profile={}（当前已切走）",
             context.device,
             context.position,
             context.profile
@@ -76,11 +76,17 @@ pub async fn push_key(context: &Context, image: Option<String>) {
 
 /// 这个键是否仍属于设备当前选中的 profile。
 ///
-/// 用 `try_read` 而不是 `await`：`render_profile` 持锁时会调 `push_key`，
-/// 如果这里再等锁就死锁了。拿不到锁时保守返回 `true`。
+/// 先读无锁镜像 `SELECTED_PAGES`：切页期间 `DEVICE_STORES` 的写锁被
+/// `set_selected_profile` 长期持有，`try_read()` 必然失败，原来失败就放行，
+/// 导致旧页插件推回来的封面被写到新页上。镜像不参与那把锁，切页一发生就
+/// 已经更新，能可靠挡住过期推送。
 fn still_on_selected_profile(context: &Context) -> bool {
-    // 直接读 DeviceConfig 里的 `selected_profile` 字段，避免 `&mut self`
-    // 的需求（读锁不能提供可变借用）。
+    if let Some(selected) = crate::store::profiles::remembered_selected_page(&context.device) {
+        return selected == context.profile;
+    }
+
+    // 镜像还没建立（进程刚启动、设备刚连上）：退回读存储。
+    // 拿不到锁时保守放行，避免把刚连上时的首帧全丢掉。
     let Ok(stores) = crate::store::profiles::DEVICE_STORES.try_read() else {
         return true;
     };
@@ -178,6 +184,11 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
     // 之前只是 `continue` 跳过，结果屏幕清空后插件内部的「已画过」
     // 缓存还在，以为不用重发，那些键就永远黑着——「刷新后媒体键不恢复」
     // 就是这个。发 `willAppear` 会让插件清掉自己那格缓存并重新 setImage。
+    //
+    // 顺序很重要：必须先 `willDisappear` 再 `willAppear`。
+    // 只发 willAppear 的话，插件看到 context 没变会当成「已经在显示」，
+    // 直接跳过重画；只有走过一次消失-出现的完整周期，插件才会真正重发图。
+    // 切页后零星几格残留上一页的封面，就是这个原因。
     let mut plugin_owned = Vec::new();
     for position in 0..key_count {
         if let Some(instance) = profile.keys.get(position).and_then(|s| s.as_ref())
@@ -188,12 +199,15 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
     }
 
     for instance in plugin_owned {
-        log::debug!(
+        log::info!(
             "通知插件重画: {} position={} plugin={}",
             instance.action.uuid,
             instance.context.position,
             instance.action.plugin
         );
+        // 先让它消失，再让它出现。少了 willDisappear 这一步，插件会把
+        // willAppear 当成重复通知而跳过重画。
+        let _ = crate::events::outbound::will_appear::will_disappear(&instance, false).await;
         let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
     }
 

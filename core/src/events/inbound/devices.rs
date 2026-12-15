@@ -32,6 +32,8 @@ pub async fn register_device(uuid: &str, mut event: PayloadEvent<crate::shared::
 		let instances = {
 			let mut locks = crate::store::profiles::acquire_locks_mut().await;
 			let selected_profile = locks.device_stores.get_selected_profile(&event.payload.id)?;
+			// 建好无锁镜像，`push_key` 的过期推送检查从这一刻起就有依据。
+			crate::store::profiles::remember_selected_page(&event.payload.id, &selected_profile);
 			let profile = locks.profile_stores.get_profile_store(&DEVICES.get(&event.payload.id).unwrap(), &selected_profile)?;
 			profile
 				.value

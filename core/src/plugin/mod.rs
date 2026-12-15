@@ -414,7 +414,18 @@ pub async fn deactivate_plugins() {
 }
 
 /// Initialise plugins from the plugins directory.
+///
+/// 幂等：只有第一次调用真正干活。WebSocket 服务器只能绑一个端口，
+/// 插件进程也只能有一份——重复调用会 spawn 出第二个插件实例去抢同一个
+/// 端口，注册消息互相覆盖，用户看到的就是「切页后部分键不刷新」。
+/// 迁移流程里需要「插件已就绪」时应该等现有的，而不是再初始化一遍。
 pub fn initialise_plugins() {
+	static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+	if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+		log::debug!("initialise_plugins 已被调用过，跳过重复初始化");
+		return;
+	}
+
 	tokio::spawn(init_websocket_server());
 	tokio::spawn(webserver::init_webserver(config_dir()));
 
@@ -520,6 +531,49 @@ pub fn initialise_plugins() {
 			}
 		}
 	});
+}
+
+/// 启动 plugins 目录里**尚未运行**的插件。
+///
+/// 迁移导入 Elgato 插件后调用：那些插件是新落地的，需要起来才能响应
+/// `willAppear`。已经在跑的不动——重复 spawn 会让第二个实例抢同一个
+/// WebSocket 端口，注册信息互相覆盖。
+pub async fn start_plugins_in(dir: &std::path::Path) {
+	let Some(tx) = SPAWNER.get().cloned() else {
+		warn!("start_plugins_in: 插件系统尚未初始化，忽略");
+		return;
+	};
+
+	let Ok(entries) = fs::read_dir(dir) else {
+		return;
+	};
+
+	for entry in entries.flatten() {
+		let path = entry.path();
+		if !path.is_dir() {
+			continue;
+		}
+		let Some(uuid) = path
+			.file_name()
+			.and_then(|n| n.to_str())
+			.map(|n| n.strip_suffix(".sdPlugin").unwrap_or(n).to_owned())
+		else {
+			continue;
+		};
+
+		// 已经在跑就跳过。
+		if INSTANCES.lock().await.contains_key(&uuid) {
+			continue;
+		}
+
+		let tx = tx.clone();
+		let path = path.clone();
+		tokio::spawn(async move {
+			if let Err(error) = initialise_plugin(path.clone(), tx).await {
+				warn!("Failed to start imported plugin at {}: {:#}", path.display(), error);
+			}
+		});
+	}
 }
 
 /// Start the WebSocket server that plugins communicate with.

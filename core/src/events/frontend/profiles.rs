@@ -40,6 +40,13 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	let selected_profile = locks.device_stores.get_selected_profile(&device)?;
 
 	if selected_profile != id {
+		log::info!("切页开始: {selected_profile} → {id}");
+
+		// 立刻把「当前页」翻到新页，抢在旧页插件的异步 setImage 之前。
+		// 镜像一更新，`push_key` 就会丢掉所有带旧页 context 的推送，
+		// 不用等下面这把写锁释放。
+		crate::store::profiles::remember_selected_page(&device, &id);
+
 		let old_profile = &locks.profile_stores.get_profile_store(&DEVICES.get(&device).unwrap(), &selected_profile)?.value;
 		for instance in old_profile
 			.keys
@@ -56,7 +63,24 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 				}
 			}
 		}
-		let _ = crate::events::outbound::devices::clear_screen(device.clone()).await;
+
+		// 逐格显式清屏，不能只靠 `clear_screen` 这一次全屏广播。
+		//
+		// 插件自己缓存「这一格我画过」，收到 willDisappear 未必会去清硬件。
+		// 全屏 clear 又是个广播：某些插件会把它当成「设备重置」而忽略，
+		// 结果就是切页后零星几格还留着上一页的图（实测是 2×2/3×3 封面组
+		// 的那几个成员）。按 position 逐个写黑，任何插件都绕不过去。
+		let key_count = (DEVICES.get(&device).map(|d| d.rows as usize * d.columns as usize)).unwrap_or(0);
+		for position in 0..key_count {
+			let context = crate::shared::Context {
+				device: device.clone(),
+				profile: selected_profile.clone(),
+				controller: "Keypad".to_owned(),
+				position: position as u8,
+			};
+			let _ = crate::events::outbound::devices::update_image(context, None).await;
+		}
+		log::info!("切页: 旧页 {selected_profile} 已逐格清屏（{key_count} 格）");
 	}
 
 	// We must use the mutable version of get_profile_store in order to create the store if it does not exist.
@@ -70,7 +94,16 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 		.chain(&mut new_profile.infobars.iter().flatten())
 	{
 		if !matches!(instance.action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
-			let _ = crate::events::outbound::will_appear::will_appear(instance).await;
+			// 失败必须记下来：插件进程不在时 willAppear 会静默失败，
+			// 那一格就永远黑着，用户只会看到「切页后某些键不刷新」。
+			if let Err(error) = crate::events::outbound::will_appear::will_appear(instance).await {
+				log::warn!(
+					"willAppear 发送失败（切页）：uuid={} plugin={} position={} err={error}",
+					instance.action.uuid,
+					instance.action.plugin,
+					instance.context.position
+				);
+			}
 		} else {
 			for child in instance.children.as_ref().unwrap() {
 				let _ = crate::events::outbound::will_appear::will_appear(child).await;
@@ -79,7 +112,10 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	}
 	store.save()?;
 
-	locks.device_stores.set_selected_profile(&device, id)?;
+	locks.device_stores.set_selected_profile(&device, id.clone())?;
+	// 兜底再同步一次：上面的提前更新可能因为 id 与 selected 相同而没走到，
+	// 这里保证镜像与存储最终一致。
+	crate::store::profiles::remember_selected_page(&device, &id);
 	drop(locks);
 
 	// 切换 profile 后必须重新渲染，否则设备会停在上一个 profile 的画面上。
