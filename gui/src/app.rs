@@ -545,59 +545,6 @@ impl LeanDeckApp {
             ui.label(egui::RichText::new(format!("{}×{}", device.columns, device.rows)).weak());
         });
 
-        // ── 页切换器 ────────────────────────────────────────────────
-        //
-        // 设备上的翻页键不一定每页都有（Elgato 原始配置就是这样），
-        // 一旦翻到没翻页键的页就出不来。这里给一个永远可见的入口。
-        if self.page_group.len() > 1 {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("页").small().weak());
-
-                let current_index = self
-                    .page_group
-                    .iter()
-                    .position(|p| Some(p) == self.profile.as_ref().map(|pr| &pr.id))
-                    .unwrap_or(0);
-                let total = self.page_group.len();
-
-                let mut goto: Option<String> = None;
-
-                if ui
-                    .add_enabled(current_index > 0, egui::Button::new("◀").small())
-                    .clicked()
-                {
-                    goto = self.page_group.get(current_index.wrapping_sub(1)).cloned();
-                }
-
-                for (index, page) in self.page_group.clone().iter().enumerate() {
-                    let selected = index == current_index;
-                    let label = format!("{}", index + 1);
-                    if ui
-                        .add(egui::Button::new(label).small().selected(selected))
-                        .on_hover_text(page)
-                        .clicked()
-                    {
-                        goto = Some(page.clone());
-                    }
-                }
-
-                if ui
-                    .add_enabled(current_index + 1 < total, egui::Button::new("▶").small())
-                    .clicked()
-                {
-                    goto = self.page_group.get(current_index + 1).cloned();
-                }
-
-                ui.label(egui::RichText::new(format!("{}/{}", current_index + 1, total)).small().weak());
-
-                if let Some(target) = goto
-                    && Some(&target) != self.profile.as_ref().map(|p| &p.id)
-                {
-                    self.switch_to_profile(device.id.clone(), target);
-                }
-            });
-        }
-
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("Profile: {}", profile.id)).weak());
         });
@@ -682,6 +629,53 @@ impl LeanDeckApp {
         if let Some(idx) = clicked {
             self.selected_slot = Some(idx);
             self.open_editor(idx);
+        }
+
+        // ── 页切换器（键格下方居中，对齐 Elgato 上位机）──────────────
+        //
+        // 设备上的翻页键不一定每页都有（Elgato 原始配置就是这样），一旦翻到
+        // 没翻页键的页就出不来。这里给一个永远可见的入口。
+        if self.page_group.len() > 1 {
+            ui.add_space(8.0);
+            let current_index = self
+                .page_group
+                .iter()
+                .position(|p| Some(p) == self.profile.as_ref().map(|pr| &pr.id))
+                .unwrap_or(0);
+
+            let mut goto: Option<String> = None;
+
+            ui.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    // 把这一排水平居中：先算宽度再塞一个等宽的占位
+                    let total = self.page_group.len();
+                    let button_w = 30.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let width = total as f32 * button_w + (total.saturating_sub(1)) as f32 * spacing;
+                    let pad = ((ui.available_width() - width) / 2.0).max(0.0);
+                    ui.add_space(pad);
+
+                    for (index, page) in self.page_group.clone().iter().enumerate() {
+                        let selected = index == current_index;
+                        if ui
+                            .add_sized(
+                                [button_w, 24.0],
+                                egui::Button::new(format!("{}", index + 1)).selected(selected),
+                            )
+                            .on_hover_text(page)
+                            .clicked()
+                        {
+                            goto = Some(page.clone());
+                        }
+                    }
+                });
+            });
+
+            if let Some(target) = goto
+                && Some(&target) != self.profile.as_ref().map(|p| &p.id)
+            {
+                self.switch_to_profile(device.id.clone(), target);
+            }
         }
 
         // 编码器 / 触摸条（如果有）
