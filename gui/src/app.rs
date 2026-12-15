@@ -216,7 +216,7 @@ impl LeanDeckApp {
                     self.profiles.sort();
                 }
 
-                // 同步页组，供上方的页切换器使用。
+                // 同步页组，供键格下方的页切换器使用。
                 self.page_group = rt.block_on(async {
                     leandeck_core::events::frontend::profiles::get_page_group(&device, &p.id).await
                 });
