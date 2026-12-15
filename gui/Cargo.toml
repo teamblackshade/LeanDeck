@@ -33,5 +33,15 @@ open = "5.3"
 memmap2 = "0.9"
 anyhow = "1.0"
 
+# 从 eframe::Frame 取原生窗口句柄，托盘图标要挂在主窗口上。
+# eframe 已经传递依赖它，声明出来才能 `use`。
+raw-window-handle = "0.6"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  # 托盘：Shell_NotifyIconW / NOTIFYICONDATAW
+  "Win32_UI_Shell",
+] }

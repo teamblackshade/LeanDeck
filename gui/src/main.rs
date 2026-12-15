@@ -11,6 +11,7 @@ mod app;
 mod editor;
 mod schema_form;
 mod sink;
+mod tray;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

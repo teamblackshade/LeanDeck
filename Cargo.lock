@@ -2505,6 +2505,7 @@ dependencies = [
  "log",
  "memmap2",
  "open",
+ "raw-window-handle",
  "serde_json",
  "tokio",
  "windows-sys 0.61.2",

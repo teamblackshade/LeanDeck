@@ -81,6 +81,17 @@ pub struct LeanDeckApp {
     new_page_name: Option<String>,
     rename_buffer: String,
     confirm_delete: Option<String>,
+
+    /// 主窗口句柄。托盘图标挂在这个窗口上。
+    hwnd: Option<isize>,
+    /// 托盘是否注册成功。失败时**不拦截关闭**，否则窗口藏起来就再也打不开。
+    tray_ok: bool,
+    /// 正在退出。
+    ///
+    /// 「退出」走的是 `ViewportCommand::Close`，而它会在下一帧把
+    /// `close_requested()` 重新置为真——那正是「关闭 = 收进托盘」要拦的信号。
+    /// 没有这个标志，退出请求会被自己拦下来，窗口又藏回去，永远退不掉。
+    quitting: bool,
 }
 
 impl LeanDeckApp {
@@ -123,6 +134,9 @@ impl LeanDeckApp {
             new_page_name: None,
             rename_buffer: String::new(),
             confirm_delete: None,
+            hwnd: None,
+            tray_ok: false,
+            quitting: false,
         };
         app.reload_all();
         app
@@ -1417,11 +1431,52 @@ impl LeanDeckApp {
 }
 
 impl eframe::App for LeanDeckApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let focused = ctx.input(|i| i.focused);
         self.visible.store(focused, Ordering::Relaxed);
 
         self.drain_events();
+
+        // 首次运行拿到窗口句柄，装托盘图标。
+        // eframe 只在第一帧之后才能给出有效的 window_handle。
+        if self.hwnd.is_none() {
+            if let Some(hwnd) = crate::tray::hwnd_from(frame) {
+                self.hwnd = Some(hwnd);
+                self.tray_ok = crate::tray::install(hwnd);
+                if !self.tray_ok {
+                    // 托盘装不上就不能拦关闭，否则用户关一次窗口程序就再也
+                    // 打不开了（进程还在，但没有入口）。
+                    log::warn!("托盘注册失败，关闭窗口将直接退出");
+                }
+            }
+        }
+
+        // 托盘命令。
+        match crate::tray::poll() {
+            Some(crate::tray::TrayCommand::Show) => {
+                if let Some(hwnd) = self.hwnd {
+                    crate::tray::restore_window(hwnd);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(crate::tray::TrayCommand::Quit) => {
+                crate::tray::request_quit();
+            }
+            None => {}
+        }
+
+        // 托盘要求退出：走正常关闭流程，让 eframe 收尾（deactivate_plugins）。
+        if crate::tray::take_quit_request() {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // 窗口此时可能还藏着。隐藏窗口收不到 `WM_PAINT`，没有自发帧，
+            // 而 `Close` 要到下一帧才变成 `close_requested()`。不补这一帧，
+            // 进程就停在「等下一帧」上，永远退不掉。
+            if let Some(hwnd) = self.hwnd {
+                crate::tray::kick_frame(hwnd);
+            }
+        }
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
@@ -1464,6 +1519,26 @@ impl eframe::App for LeanDeckApp {
                 self.reload_profiles();
             }
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        }
+
+        // 关窗口 = 收进托盘。
+        //
+        // 只有托盘真的装上了才拦：否则窗口藏起来后没有图标能把它叫回来，
+        // 用户会以为程序挂了（进程还在后台跑）。
+        //
+        // `quitting` 时必须放行：退出走的也是这条 `close_requested` 通路，
+        // 拦下来就把自己锁死了。
+        if self.tray_ok && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 图标必须在窗口销毁前摘掉，否则托盘区会留下一个点不动的死图标
+        // （它指向的 HWND 已经没了），直到用户把鼠标划过去才消失。
+        if let Some(hwnd) = self.hwnd {
+            crate::tray::remove(hwnd);
         }
     }
 }
