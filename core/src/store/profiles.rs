@@ -318,6 +318,22 @@ impl DeviceStores {
 			.unwrap_or_default())
 	}
 
+	/// 取整个页组映射，供删除 profile 时清理引用用。
+	///
+	/// 返回的是克隆而不是引用：调用方要在持有写锁的同时改它，
+	/// 边遍历边改同一个 map 借不过去。
+	pub fn all_page_groups(
+		&mut self,
+		device: &str,
+	) -> Result<std::collections::HashMap<String, Vec<String>>, anyhow::Error> {
+		let _ = self.get_selected_profile(device)?;
+		Ok(self
+			.stores
+			.get(device)
+			.map(|s| s.value.page_groups.clone())
+			.unwrap_or_default())
+	}
+
 }
 
 pub fn get_device_profiles(device: &str) -> Result<Vec<String>, anyhow::Error> {

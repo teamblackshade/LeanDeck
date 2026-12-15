@@ -92,8 +92,45 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	Ok(())
 }
 pub async fn delete_profile(device: String, profile: String) {
-	let mut profile_stores = PROFILE_STORES.write().await;
-	profile_stores.delete_profile(&device, &profile);
+	{
+		let mut profile_stores = PROFILE_STORES.write().await;
+		profile_stores.delete_profile(&device, &profile);
+	}
+
+	// 把这一页从所有页组里摘掉。
+	//
+	// 不摘的话页切换器会留下一个指向已删文件的按钮：点下去 `set_selected_profile`
+	// 找不到 profile，切换静默失败，用户看到的就是「这个按钮坏了」。
+	// 组里只剩一页时整组删掉——一页的「页组」没有意义，留着还会让单页设备
+	// 误以为有兄弟页。
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	let Ok(groups) = stores.all_page_groups(&device) else {
+		return;
+	};
+	if groups.is_empty() {
+		return;
+	}
+
+	let mut changed = false;
+	let mut next: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+	for (key, mut members) in groups {
+		if !members.contains(&profile) {
+			next.insert(key, members);
+			continue;
+		}
+		changed = true;
+		members.retain(|p| p != &profile);
+		if members.len() > 1 {
+			// 组还成立：每个成员都要重新指向收窄后的组。
+			for member in &members {
+				next.insert(member.clone(), members.clone());
+			}
+		}
+	}
+
+	if changed {
+		let _ = stores.set_page_groups(&device, next);
+	}
 }
 pub async fn rename_profile(device: String, old_id: String, new_id: String, retain: bool) -> Result<(), Error> {
 	let mut locks = acquire_locks_mut().await;
