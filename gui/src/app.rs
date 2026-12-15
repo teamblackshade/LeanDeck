@@ -2,12 +2,19 @@
 //!
 //! ## 布局
 //!
+//! 对齐 Elgato 官方上位机：没有左侧栏，设备与页都在顶栏下拉里。
+//!
 //! ```text
-//! ┌────────────┬──────────────────────────────┬──────────────┐
-//! │ 侧栏       │ 主区                          │ 动作设置     │
-//! │ 设备列表   │ 设备网格 / 插件 / 设置        │ (schema 表单)│
-//! │ Profile    │                               │              │
-//! └────────────┴──────────────────────────────┴──────────────┘
+//! ┌────────────────────────────────────────────┬───────────────┐
+//! │ 设备 ⌄                                     │ [键] [插件]   │
+//! │ 页   ⌄                    搜索  ⚙  ☰       │  动作库       │
+//! ├────────────────────────────────────────────┤               │
+//! │                                            │  ──────────   │
+//! │            8×4 键格（居中）                 │  按键属性     │
+//! │                                            │               │
+//! │            ★ 1 2 3 +                       │               │
+//! │        选择要配置操作的按键。               │               │
+//! └────────────────────────────────────────────┴───────────────┘
 //! ```
 //!
 //! ## 内存设计
@@ -34,10 +41,15 @@ const TEXTURE_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Devices,
-    Actions,
-    Plugins,
+    Deck,
     Settings,
+}
+
+/// 右侧面板的两个标签，对应官方截图里的「键 / 插件」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Keys,
+    Plugins,
 }
 
 pub struct LeanDeckApp {
@@ -47,6 +59,7 @@ pub struct LeanDeckApp {
     logs: PathBuf,
 
     tab: Tab,
+    right_tab: RightTab,
     devices: Vec<DeviceInfo>,
     selected_device: Option<String>,
     profiles: Vec<String>,
@@ -72,14 +85,21 @@ pub struct LeanDeckApp {
 
     textures: HashMap<String, egui::TextureHandle>,
     texture_order: Vec<String>,
+    /// 侧栏品牌 logo 的纹理句柄。只解码一次，之后一直复用。
+    brand: Option<egui::TextureHandle>,
 
     new_profile_name: String,
-    /// 新建页面时弹出的输入框内容；`None` 表示输入框没打开。
-    ///
-    /// 和上面的 `new_profile_name` 分开存：侧栏那个是常驻的单行输入框，
-    /// 这里的是一次性弹窗，混用会让弹窗关掉后残留半截页名。
-    new_page_name: Option<String>,
     rename_buffer: String,
+    /// 新建页后请求把焦点放到顶栏改名框：下一次绘制时消费掉。
+    focus_rename: bool,
+    /// 顶栏是否展开「重命名当前页」输入行。
+    renaming: bool,
+    /// 改名行刚展开，需要把焦点塞进输入框（只请求一次）。
+    rename_focus: bool,
+    /// 顶栏是否展开「新建 profile」输入行。
+    creating_profile: bool,
+    /// 被星标的页（仅本次运行内有效，官方那个星标也是收藏页）。
+    starred: Vec<String>,
     confirm_delete: Option<String>,
 
     /// 主窗口句柄。托盘图标挂在这个窗口上。
@@ -114,7 +134,8 @@ impl LeanDeckApp {
             visible,
             config,
             logs,
-            tab: Tab::Devices,
+            tab: Tab::Deck,
+            right_tab: RightTab::Keys,
             devices: Vec::new(),
             selected_device: None,
             profiles: Vec::new(),
@@ -130,9 +151,14 @@ impl LeanDeckApp {
             status_is_error: false,
             textures: HashMap::new(),
             texture_order: Vec::new(),
+            brand: None,
             new_profile_name: String::new(),
-            new_page_name: None,
             rename_buffer: String::new(),
+            focus_rename: false,
+            renaming: false,
+            rename_focus: false,
+            creating_profile: false,
+            starred: Vec::new(),
             confirm_delete: None,
             hwnd: None,
             tray_ok: false,
@@ -274,11 +300,44 @@ impl LeanDeckApp {
                 self.selected_slot = None;
                 self.editor = None;
                 self.rename_buffer.clear();
+                self.renaming = false;
                 self.reload_profile();
                 self.note(format!("已切换到 {target}"));
             }
             Err(e) => self.error(format!("切换失败: {}", e.description)),
         }
+    }
+
+    /// 点 `+` 直接建页：名字自动生成，之后在顶栏改名。
+    ///
+    /// 自动名取「页组第一页的名字 + 递增序号」，跳过已占用的名字。
+    /// 不能拿当前页名当基名：当前页已经是 `Companion XL 1`，再加序号就成了
+    /// `Companion XL 1 2`——序号会一层层叠下去。
+    fn add_page_auto(&mut self, device: String) {
+        let current = self
+            .profile
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "Page".to_owned());
+        let base = self
+            .page_group
+            .first()
+            .cloned()
+            .unwrap_or_else(|| current.clone());
+
+        // 跳过已被占用的 `base N`。`base` 本身是第 1 页。
+        let existing: std::collections::HashSet<String> =
+            self.profiles.iter().cloned().collect();
+        let mut n = 2usize;
+        let name = loop {
+            let candidate = format!("{base} {n}");
+            if !existing.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+
+        self.add_page(device, name);
     }
 
     /// 以当前页为模板新建一页，并入当前页组后切过去。
@@ -332,9 +391,12 @@ impl LeanDeckApp {
             stores.set_page_groups(&device, groups)
         });
 
-        self.new_page_name = None;
         self.reload_profiles();
         self.switch_to_profile(device, name.clone());
+        // 名字是自动生成的，直接把顶栏改名框填好并请求聚焦，
+        // 用户接着打字就是改名，不用再点一次。
+        self.rename_buffer = name.clone();
+        self.focus_rename = true;
         self.note(format!("已新建页 {name}"));
     }
 
@@ -419,171 +481,210 @@ impl LeanDeckApp {
 
     // ─────────────────────────── 绘制 ───────────────────────────
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.heading("LeanDeck");
-        ui.label(egui::RichText::new("原生 Rust · 无 webview").small().weak());
-        ui.add_space(8.0);
-        ui.separator();
+    /// 侧栏品牌 logo。第一次调用时解码并上传纹理，之后直接返回句柄。
+    fn brand_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if let Some(handle) = &self.brand {
+            return Some(handle.clone());
+        }
+        let icon = crate::icon::window_icon()?;
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        let handle = ctx.load_texture("brand", image, egui::TextureOptions::LINEAR);
+        self.brand = Some(handle.clone());
+        Some(handle)
+    }
 
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("设备").small().strong());
-        if self.devices.is_empty() {
-            ui.label(egui::RichText::new("未检测到设备").small().weak());
-        } else {
-            let devices: Vec<(String, String, u8, u8)> = self
-                .devices
-                .iter()
-                .map(|d| (d.id.clone(), d.name.clone(), d.rows, d.columns))
-                .collect();
-            let mut picked = None;
-            for (id, name, rows, cols) in devices {
-                let selected = self.selected_device.as_deref() == Some(id.as_str());
-                let label = format!("{name}  ({cols}×{rows})");
-                if ui.selectable_label(selected, label).clicked() {
-                    picked = Some(id);
-                }
-            }
-            if let Some(id) = picked {
-                self.selected_device = Some(id);
-                self.selected_slot = None;
-                self.editor = None;
-                self.reload_profiles();
-            }
+    /// 顶栏。对齐官方截图：左边两行下拉（设备 / 页），右边搜索 + 设置 + 菜单。
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.focus_rename) {
+            self.renaming = true;
+            self.rename_focus = true;
         }
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Profile").small().strong());
-
-        if self.profiles.is_empty() {
-            ui.label(egui::RichText::new("无").small().weak());
-        } else {
-            let current = self.profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-            let profiles = self.profiles.clone();
-            let mut picked = None;
-            egui::ScrollArea::vertical()
-                .id_salt("profile_list")
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    for p in &profiles {
-                        if ui.selectable_label(*p == current, p).clicked() {
-                            picked = Some(p.clone());
-                        }
-                    }
-                });
-            if let Some(p) = picked {
-                if let Some(device) = self.selected_device.clone() {
-                    self.switch_to_profile(device, p);
-                }
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            if let Some(texture) = self.brand_texture(ui.ctx()) {
+                ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(24.0, 24.0)));
             }
+            ui.add_space(4.0);
 
-            // 当前 profile 的改名 / 删除
-            if !current.is_empty() {
-                ui.horizontal(|ui| {
-                    if self.rename_buffer.is_empty() {
-                        self.rename_buffer = current.clone();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.rename_buffer)
-                            .desired_width(96.0)
-                            .hint_text("新名字"),
-                    );
-                    let target = self.rename_buffer.trim().to_owned();
-                    let can_rename = !target.is_empty() && target != current;
-                    if ui
-                        .add_enabled(can_rename, egui::Button::new("改名").small())
-                        .clicked()
-                    {
-                        if let Some(device) = self.selected_device.clone() {
-                            let rt = crate::rt().clone();
-                            match rt.block_on(async {
-                                leandeck_core::events::frontend::profiles::rename_profile(
-                                    device,
-                                    current.clone(),
-                                    target.clone(),
-                                    true,
-                                )
-                                .await
-                            }) {
-                                Ok(()) => {
-                                    self.rename_buffer.clear();
-                                    self.reload_profiles();
-                                    self.note(format!("已改名为 {target}"));
-                                }
-                                Err(e) => self.error(format!("改名失败: {}", e.description)),
+            ui.vertical(|ui| {
+                // 设备下拉。
+                let device_text = self
+                    .devices
+                    .iter()
+                    .find(|d| Some(&d.id) == self.selected_device.as_ref())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "未检测到设备".to_owned());
+                let devices: Vec<(String, String)> = self
+                    .devices
+                    .iter()
+                    .map(|d| (d.id.clone(), d.name.clone()))
+                    .collect();
+                let mut picked_device = None;
+                egui::ComboBox::from_id_salt("device_picker")
+                    .selected_text(device_text)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &devices {
+                            let selected =
+                                self.selected_device.as_deref() == Some(id.as_str());
+                            if ui.selectable_label(selected, name).clicked() {
+                                picked_device = Some(id.clone());
                             }
                         }
+                    });
+                if let Some(id) = picked_device {
+                    self.selected_device = Some(id);
+                    self.selected_slot = None;
+                    self.editor = None;
+                    self.reload_profiles();
+                }
+
+                // 页下拉 + 改名 / 新建入口。
+                ui.horizontal(|ui| {
+                    let profile_text = self
+                        .profile
+                        .as_ref()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| "无 profile".to_owned());
+                    let profiles = self.profiles.clone();
+                    let mut picked = None;
+                    egui::ComboBox::from_id_salt("profile_picker")
+                        .selected_text(profile_text)
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            for p in &profiles {
+                                let selected =
+                                    self.profile.as_ref().map(|x| &x.id) == Some(p);
+                                if ui.selectable_label(selected, p).clicked() {
+                                    picked = Some(p.clone());
+                                }
+                            }
+                        });
+                    if let Some(p) = picked {
+                        if let Some(device) = self.selected_device.clone() {
+                            self.switch_to_profile(device, p);
+                        }
                     }
 
-                    // 两步确认，避免误删
-                    if self.confirm_delete.as_deref() == Some(current.as_str()) {
+                    if ui
+                        .small_button("✏")
+                        .on_hover_text("重命名当前页")
+                        .clicked()
+                    {
+                        self.rename_buffer = self
+                            .profile
+                            .as_ref()
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default();
+                        self.renaming = true;
+                        self.rename_focus = true;
+                    }
+                    if ui
+                        .small_button("＋")
+                        .on_hover_text("新建 profile")
+                        .clicked()
+                    {
+                        self.creating_profile = !self.creating_profile;
+                    }
+                });
+
+                // 展开的改名行。回车或点保存提交，取消收起。
+                if self.renaming {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_buffer)
+                                .desired_width(150.0)
+                                .hint_text("页名"),
+                        );
+                        if std::mem::take(&mut self.rename_focus) {
+                            resp.request_focus();
+                        }
+                        let target = self.rename_buffer.trim().to_owned();
+                        let current = self
+                            .profile
+                            .as_ref()
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default();
+                        let dirty = !target.is_empty() && target != current;
+                        let submitted = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let save =
+                            (dirty && ui.small_button("保存").clicked()) || (dirty && submitted);
+                        if save {
+                            if let Some(device) = self.selected_device.clone() {
+                                let rt = crate::rt().clone();
+                                match rt.block_on(async {
+                                    leandeck_core::events::frontend::profiles::rename_profile(
+                                        device,
+                                        current.clone(),
+                                        target.clone(),
+                                        true,
+                                    )
+                                    .await
+                                }) {
+                                    Ok(()) => {
+                                        self.renaming = false;
+                                        self.rename_buffer.clear();
+                                        self.reload_profiles();
+                                        self.note(format!("已改名为 {target}"));
+                                    }
+                                    Err(e) => self.error(format!("改名失败: {}", e.description)),
+                                }
+                            }
+                        }
+                        if ui.small_button("取消").clicked() {
+                            self.renaming = false;
+                        }
+                    });
+                }
+
+                // 展开的新建 profile 行。
+                if self.creating_profile {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_profile_name)
+                                .desired_width(150.0)
+                                .hint_text("新 profile 名"),
+                        );
+                        let name = self.new_profile_name.trim().to_owned();
                         if ui
-                            .add(egui::Button::new("确认删除").small())
+                            .add_enabled(!name.is_empty(), egui::Button::new("创建").small())
                             .clicked()
                         {
                             if let Some(device) = self.selected_device.clone() {
                                 let rt = crate::rt().clone();
-                                rt.block_on(async {
-                                    leandeck_core::events::frontend::profiles::delete_profile(
+                                match rt.block_on(async {
+                                    leandeck_core::events::frontend::profiles::create_profile(
                                         device,
-                                        current.clone(),
+                                        name.clone(),
+                                        None,
                                     )
                                     .await
-                                });
-                                self.confirm_delete = None;
-                                self.rename_buffer.clear();
-                                self.reload_profiles();
-                                self.note(format!("已删除 {current}"));
+                                }) {
+                                    Ok(()) => {
+                                        self.new_profile_name.clear();
+                                        self.creating_profile = false;
+                                        self.reload_profiles();
+                                        self.note(format!("已创建 {name}"));
+                                    }
+                                    Err(e) => self.error(format!("创建失败: {}", e.description)),
+                                }
                             }
                         }
                         if ui.small_button("取消").clicked() {
-                            self.confirm_delete = None;
+                            self.creating_profile = false;
                         }
-                    } else if ui.small_button("删除").clicked() {
-                        self.confirm_delete = Some(current.clone());
-                    }
-                });
-            }
-        }
-
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_profile_name)
-                    .hint_text("新 profile")
-                    .desired_width(96.0),
-            );
-            if ui.small_button("+").clicked() && !self.new_profile_name.trim().is_empty() {
-                let name = self.new_profile_name.trim().to_owned();
-                if let Some(device) = self.selected_device.clone() {
-                    let rt = crate::rt().clone();
-                    match rt.block_on(async {
-                        leandeck_core::events::frontend::profiles::create_profile(device, name.clone(), None)
-                            .await
-                    }) {
-                        Ok(()) => {
-                            self.new_profile_name.clear();
-                            self.reload_profiles();
-                            self.note(format!("已创建 {name}"));
-                        }
-                        Err(e) => self.error(format!("创建失败: {}", e.description)),
-                    }
+                    });
                 }
-            }
-        });
+            });
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.selectable_value(&mut self.tab, Tab::Devices, "  设备与按键");
-        ui.selectable_value(&mut self.tab, Tab::Actions, "  动作库");
-        ui.selectable_value(&mut self.tab, Tab::Plugins, "  插件");
-        ui.selectable_value(&mut self.tab, Tab::Settings, "  设置");
-
-        // 状态贴底
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(6.0);
+            // 状态反馈：不单独占一条底栏，官方截图底部只有居中提示。
+            // 放在顶栏设备/页之后，够显眼也不抢布局。
+            ui.add_space(14.0);
             if !self.status.is_empty() {
                 let color = if self.status_is_error {
                     egui::Color32::from_rgb(230, 120, 110)
@@ -592,11 +693,107 @@ impl LeanDeckApp {
                 };
                 ui.label(egui::RichText::new(&self.status).small().color(color));
             }
-            if ui.small_button("刷新").clicked() {
-                self.reload_all();
-                self.note("已刷新");
-            }
+
+            // 右侧工具：菜单在最右，依次是搜索、设置。
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("☰", |ui| {
+                    if ui.button("刷新设备与页").clicked() {
+                        ui.close();
+                        self.reload_all();
+                        self.note("已刷新");
+                    }
+                    if ui.button("设置").clicked() {
+                        ui.close();
+                        self.tab = Tab::Settings;
+                    }
+                    if let Some(current) = self.profile.as_ref().map(|p| p.id.clone()) {
+                        let confirming =
+                            self.confirm_delete.as_deref() == Some(current.as_str());
+                        let label = if confirming {
+                            "确认删除当前页"
+                        } else {
+                            "删除当前页…"
+                        };
+                        if ui.button(label).clicked() {
+                            if confirming {
+                                if let Some(device) = self.selected_device.clone() {
+                                    let rt = crate::rt().clone();
+                                    rt.block_on(async {
+                                        leandeck_core::events::frontend::profiles::delete_profile(
+                                            device,
+                                            current.clone(),
+                                        )
+                                        .await
+                                    });
+                                    self.confirm_delete = None;
+                                    self.reload_profiles();
+                                    self.note(format!("已删除 {current}"));
+                                }
+                                ui.close();
+                            } else {
+                                self.confirm_delete = Some(current.clone());
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("退出 LeanDeck").clicked() {
+                        ui.close();
+                        crate::tray::request_quit();
+                    }
+                })
+                .response
+                .on_hover_text("菜单");
+
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.action_filter)
+                        .hint_text("搜索")
+                        .desired_width(150.0),
+                );
+
+                let settings_active = self.tab == Tab::Settings;
+                if ui
+                    .selectable_label(settings_active, "⚙")
+                    .on_hover_text("设置")
+                    .clicked()
+                {
+                    self.tab = Tab::Settings;
+                }
+            });
         });
+        ui.add_space(5.0);
+    }
+
+    /// 右侧面板：「键」是动作库 + 选中键属性，「插件」是插件管理。
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.right_tab, RightTab::Keys, "键");
+            ui.selectable_value(&mut self.right_tab, RightTab::Plugins, "插件");
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        match self.right_tab {
+            RightTab::Keys => {
+                egui::TopBottomPanel::bottom("selected_key")
+                    .resizable(true)
+                    .default_height(200.0)
+                    .min_height(70.0)
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("key_editor_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(6.0);
+                                self.editor_panel(ui);
+                            });
+                    });
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    self.actions_page(ui);
+                });
+            }
+            RightTab::Plugins => self.plugins_page(ui),
+        }
     }
 
     fn devices_page(&mut self, ui: &mut egui::Ui) {
@@ -607,7 +804,7 @@ impl LeanDeckApp {
             .cloned()
         else {
             ui.centered_and_justified(|ui| {
-                ui.label("没有检测到 Stream Deck 设备。插上后点左下角「刷新」。");
+                ui.label("没有检测到 Stream Deck 设备。插上后点右下角「刷新」。");
             });
             return;
         };
@@ -617,33 +814,33 @@ impl LeanDeckApp {
             return;
         };
 
-        ui.horizontal(|ui| {
-            ui.heading(&device.name);
-            ui.label(egui::RichText::new(format!("{}×{}", device.columns, device.rows)).weak());
-        });
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("Profile: {}", profile.id)).weak());
-        });
-
         ui.add_space(6.0);
 
         let cols = device.columns.max(1) as usize;
         let rows = device.rows.max(1) as usize;
 
-        // 可用宽度决定键大小
-        let avail = ui.available_width().min(ui.available_height() - 90.0);
-        let cell = ((avail - (cols as f32 + 1.0) * 6.0) / cols as f32)
-            .min((avail - (rows as f32 + 1.0) * 6.0) / rows as f32)
-            .clamp(48.0, 132.0);
+        // 键格边长由「宽能放几个」和「高能放几行」共同决定，两者取小。
+        //
+        // 分别算：宽度只扣列间距，高度只扣行间距。之前把宽度和高度套同一个
+        // 公式，行数一多就把高度算超，最后一行被裁掉。
+        // 底部留 90px 给页切换器和编码器提示。
+        let gap = 6.0;
+        let by_width = (ui.available_width() - (cols as f32 + 1.0) * gap) / cols as f32;
+        let by_height =
+            (ui.available_height() - 90.0 - (rows as f32 + 1.0) * gap) / rows as f32;
+        let cell = by_width.min(by_height).clamp(40.0, 132.0);
 
         let mut clicked: Option<usize> = None;
         let ctx = ui.ctx().clone();
 
-        egui::Grid::new("key_grid")
-            .spacing([6.0, 6.0])
-            .show(ui, |ui| {
-                for r in 0..rows {
+        // 键格在中间区域水平居中（官方布局四周留白更均匀）。
+        let grid_w = cols as f32 * cell + (cols as f32 - 1.0) * gap;
+        let grid_pad = ((ui.available_width() - grid_w) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(grid_pad);
+            egui::Grid::new("key_grid")
+                .spacing([6.0, 6.0])
+                .show(ui, |ui| {                for r in 0..rows {
                     for c in 0..cols {
                         let idx = r * cols + c;
                         let slot = profile.keys.get(idx).and_then(|s| s.as_ref());
@@ -702,6 +899,7 @@ impl LeanDeckApp {
                     ui.end_row();
                 }
             });
+        });
 
         if let Some(idx) = clicked {
             self.selected_slot = Some(idx);
@@ -725,18 +923,36 @@ impl LeanDeckApp {
 
             let mut goto: Option<String> = None;
             let mut want_new_page = false;
+            let mut toggle_star = false;
 
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
                     // 把这一排水平居中：先算宽度再塞一个等宽的占位。
-                    // `+` 按钮也计入宽度，否则整排会偏左半个按钮。
+                    // 星标和 `+` 也要计入宽度，否则整排会偏。
                     let total = self.page_group.len();
                     let button_w = 30.0;
                     let spacing = ui.spacing().item_spacing.x;
-                    let count = total as f32 + 1.0;
+                    let count = total as f32 + 2.0;
                     let width = count * button_w + (count - 1.0) * spacing;
                     let pad = ((ui.available_width() - width) / 2.0).max(0.0);
                     ui.add_space(pad);
+
+                    // 星标：收藏当前页（和官方一样排在页号最左边）。
+                    let starred = self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| self.starred.contains(&p.id));
+                    let star = if starred { "★" } else { "☆" };
+                    if ui
+                        .add_sized(
+                            [button_w, 24.0],
+                            egui::Button::new(star).selected(starred),
+                        )
+                        .on_hover_text("收藏此页")
+                        .clicked()
+                    {
+                        toggle_star = true;
+                    }
 
                     for (index, page) in self.page_group.clone().iter().enumerate() {
                         let selected = index == current_index;
@@ -762,6 +978,16 @@ impl LeanDeckApp {
                 });
             });
 
+            if toggle_star {
+                if let Some(id) = self.profile.as_ref().map(|p| p.id.clone()) {
+                    if let Some(pos) = self.starred.iter().position(|p| p == &id) {
+                        self.starred.remove(pos);
+                    } else {
+                        self.starred.push(id);
+                    }
+                }
+            }
+
             if let Some(target) = goto
                 && Some(&target) != self.profile.as_ref().map(|p| &p.id)
             {
@@ -769,7 +995,21 @@ impl LeanDeckApp {
             }
 
             if want_new_page {
-                self.new_page_name = Some(String::new());
+                // 不再弹窗问名字：按「页组基名 + 序号」自动建一页并切过去，
+                // 名字在顶栏的改名框里改。少一次打断，符合「先建后命名」。
+                self.add_page_auto(device.id.clone());
+            }
+
+            // 官方截图里这行灰提示就贴在页号下面居中。
+            ui.add_space(6.0);
+            if self.selected_slot.is_none() {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("选择要配置操作的按键。")
+                            .small()
+                            .weak(),
+                    );
+                });
             }
         }
 
@@ -787,49 +1027,6 @@ impl LeanDeckApp {
             });
         }
 
-        // 新建页面的名字输入框。
-        //
-        // 不用侧栏那种常驻输入框：页名只在点 `+` 的那一刻有意义，弹窗能顺带
-        // 给出「回车确认」，也避免用户以为那个常驻框是在给 profile 改名。
-        if let Some(mut name) = self.new_page_name.take() {
-            let mut open = true;
-            let mut confirmed = false;
-            // 「取消」不能直接改 `open`：`open` 已经被 `.open(&mut open)` 借给
-            // 窗口了，闭包里再改就是二次可变借用。用一个中转标记，窗口关闭
-            // （点 X）和点「取消」最后都归到「不保留输入内容」。
-            let mut cancelled = false;
-            egui::Window::new("新建页面")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ui.ctx(), |ui| {
-                    ui.label("页名");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut name)
-                            .desired_width(220.0)
-                            .hint_text("例如：Companion XL 3"),
-                    );
-                    // 回车直接确认，少点一次鼠标。
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        confirmed = true;
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("创建").clicked() {
-                            confirmed = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
-
-            if confirmed {
-                self.add_page(device.id.clone(), name);
-            } else if open && !cancelled {
-                self.new_page_name = Some(name);
-            }
-        }
     }
 
     fn open_editor(&mut self, idx: usize) {
@@ -846,8 +1043,7 @@ impl LeanDeckApp {
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
         let Some(editor) = self.editor.as_mut() else {
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new("点一个按键来编辑它的设置").weak());
+            // 选中提示只在键格下方显示一次，右侧留白，和官方一致。
             return;
         };
 
@@ -917,30 +1113,10 @@ impl LeanDeckApp {
     }
 
     fn actions_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("动作库");
-        ui.label(
-            egui::RichText::new("先在设备页点一个空键，再点这里的动作放置")
-                .small()
-                .weak(),
-        );
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            ui.label("搜索");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.action_filter)
-                    .hint_text("动作名或 UUID")
-                    .desired_width(220.0),
-            );
-            if ui.small_button("清空").clicked() {
-                self.action_filter.clear();
-            }
-        });
-
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         if self.categories.is_empty() {
-            ui.label("还没有安装任何插件。");
+            ui.label(egui::RichText::new("还没有安装任何插件。").weak());
             return;
         }
 
@@ -965,6 +1141,7 @@ impl LeanDeckApp {
 
         let target_slot = self.selected_slot;
         let mut place: Option<String> = None;
+        let mut hint_no_slot = false;
 
         egui::ScrollArea::vertical()
             .id_salt("action_scroll")
@@ -974,29 +1151,54 @@ impl LeanDeckApp {
                 for (cat, name, uuid) in &rows {
                     if *cat != current_cat {
                         if !current_cat.is_empty() {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                         }
-                        ui.label(egui::RichText::new(cat).strong());
+                        ui.label(egui::RichText::new(cat).strong().size(13.0));
+                        ui.add_space(2.0);
                         current_cat = cat.clone();
                     }
-                    ui.horizontal(|ui| {
-                        let can = target_slot.is_some();
-                        if ui
-                            .add_enabled(can, egui::Button::new(name).min_size(egui::vec2(180.0, 0.0)))
-                            .clicked()
-                        {
+
+                    // 官方那栏是纯文本行，不是一排按钮。这里自绘一行：
+                    // 悬停才出现底色，文字左对齐。
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 21.0),
+                        egui::Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            4.0,
+                            ui.visuals().widgets.hovered.bg_fill,
+                        );
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(13.0),
+                        ui.visuals().text_color(),
+                    );
+
+                    if resp.on_hover_text(uuid.as_str()).clicked() {
+                        if target_slot.is_some() {
                             place = Some(uuid.clone());
+                        } else {
+                            hint_no_slot = true;
                         }
-                        ui.label(egui::RichText::new(uuid).small().weak());
-                    });
+                    }
                 }
                 if rows.is_empty() {
+                    ui.add_space(6.0);
                     ui.label(egui::RichText::new("没有匹配的动作").weak());
                 }
             });
 
         if let Some(uuid) = place {
             self.place_action(&uuid);
+        }
+        if hint_no_slot {
+            self.note("先在键格上点一个键，再选动作");
         }
     }
 
@@ -1047,13 +1249,13 @@ impl LeanDeckApp {
     }
 
     fn plugins_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("插件");
+        ui.add_space(6.0);
         ui.label(
             egui::RichText::new(format!("已安装 {} 个", self.plugins.len()))
                 .small()
                 .weak(),
         );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let mut reload: Option<String> = None;
         let mut remove: Option<String> = None;
@@ -1180,9 +1382,10 @@ impl LeanDeckApp {
             }
             Ok(list) => {
                 self.note(format!("已导入 {} 个插件，正在重载…", list.len()));
-                // 立刻启动刚导入的插件
+                // 只启动刚导入的插件，别把已在跑的再 spawn 一遍。
+                let plugin_dir = leandeck_core::ui().config_dir().join("plugins");
                 rt.block_on(async {
-                    leandeck_core::plugin::initialise_plugins();
+                    leandeck_core::plugin::start_plugins_in(&plugin_dir).await;
                 });
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 self.reload_all();
@@ -1216,7 +1419,12 @@ impl LeanDeckApp {
             .block_on(async { leandeck_core::events::frontend::plugins::import_from_elgato().await })
             .unwrap_or_default();
         if !imported.is_empty() {
-            rt.block_on(async { leandeck_core::plugin::initialise_plugins() });
+            // 只启动这次新导入的插件。全部重来会让已经在跑的那几个再 spawn
+            // 一份，第二个实例抢同一个 WebSocket 端口，注册信息互相覆盖，
+            // 表现就是「切页后部分键不刷新」。
+            let rt = crate::rt().clone();
+            let plugin_dir = leandeck_core::ui().config_dir().join("plugins");
+            rt.block_on(async { leandeck_core::plugin::start_plugins_in(&plugin_dir).await });
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
 
@@ -1296,7 +1504,12 @@ impl LeanDeckApp {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("设置");
+        ui.horizontal(|ui| {
+            if ui.button("← 返回").clicked() {
+                self.tab = Tab::Deck;
+            }
+            ui.heading("设置");
+        });
         ui.add_space(4.0);
 
         let mut s = self.settings.clone();
@@ -1486,34 +1699,28 @@ impl eframe::App for LeanDeckApp {
             }
         }
 
-        egui::SidePanel::left("sidebar")
-            .resizable(false)
-            .exact_width(210.0)
-            .show(ctx, |ui| self.sidebar(ui));
+        // 顶栏：设备 / 页下拉，搜索、设置、菜单。没有左侧栏，对齐官方布局。
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| self.top_bar(ui));
 
-        if self.tab == Tab::Devices {
-            egui::SidePanel::right("editor")
+        if self.tab == Tab::Deck {
+            egui::SidePanel::right("right_panel")
                 .resizable(true)
-                .default_width(330.0)
-                .min_width(260.0)
-                .show(ctx, |ui| {
-                    ui.add_space(6.0);
-                    self.editor_panel(ui);
-                });
+                .default_width(300.0)
+                .min_width(240.0)
+                .max_width(420.0)
+                .show(ctx, |ui| self.right_panel(ui));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);
             match self.tab {
-                Tab::Devices => self.devices_page(ui),
-                Tab::Actions => self.actions_page(ui),
-                Tab::Plugins => self.plugins_page(ui),
+                Tab::Deck => self.devices_page(ui),
                 Tab::Settings => self.settings_page(ui),
             }
         });
 
         // 设备页可见且窗口聚焦时，1 秒刷一次键面快照（内存克隆，无 I/O）。
-        if self.tab == Tab::Devices && focused {
+        if self.tab == Tab::Deck && focused {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
 

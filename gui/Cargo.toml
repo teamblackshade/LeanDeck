@@ -45,3 +45,6 @@ windows-sys = { version = "0.61", features = [
   # 托盘：Shell_NotifyIconW / NOTIFYICONDATAW
   "Win32_UI_Shell",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

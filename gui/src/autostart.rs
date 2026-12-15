@@ -1,119 +1,147 @@
-//! 开机自启：读写当前用户的 Run 注册表项。
+//! 开机自启：在「启动」文件夹里放一个快捷方式。
 //!
-//! 用 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 而不是计划任务或
-//! 启动文件夹：这是 Windows 上最标准、最不需要管理员权限的做法，任务管理器
-//! 的「启动」页也能直接看到并禁用。
+//! 用 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LeanDeck.lnk`
+//! 而不是 `HKCU\...\Run`：快捷方式就在资源管理器里看得见，可以右键、改名、
+//! 删除、复制，任务管理器的「启动」页也能直接禁用。注册表条目在资源管理器里
+//! 摸不到，用户没法自己管理。
 //!
-//! 注册表是唯一真相来源。`Settings.autolaunch` 只记录用户最后一次的选择，
-//! 真正决定开机是否启动的是这里——所以 UI 必须读注册表，不能读那个字段。
+//! 启动文件夹是唯一真相来源。`Settings.autolaunch` 只记录用户最后一次的
+//! 选择，真正决定开机是否启动的是这里——所以 UI 必须读快捷方式是否存在。
+//!
+//! 快捷方式通过 PowerShell 的 `WScript.Shell` COM 创建：windows-sys 不带
+//! COM 接口的 vtable 封装，手写 IShellLinkW 太啰嗦，而 PowerShell 一次调用
+//! 就能完成。加 `CREATE_NO_WINDOW`，不弹窗、不抢焦点。
 
-/// 注册表里的值名。用程序名，任务管理器里显示的就是它。
-///
-/// 只在 Windows 实现里用得到；其它平台没有注册表，留着只会变成 dead_code。
+/// 旧版本写在 `HKCU\...\Run` 里的值名。保留它只为了升级时清理掉，避免
+/// 启动文件夹和注册表两处同时生效、开机启动两次。
 #[cfg(windows)]
-const VALUE_NAME: &str = "LeanDeck";
+const LEGACY_VALUE_NAME: &str = "LeanDeck";
 
-/// Run 键的完整路径。同样只在 Windows 实现里用得到。
+/// 旧版 Run 键路径，仅清理用。
 #[cfg(windows)]
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const LEGACY_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// 启动文件夹里快捷方式的名字。
+#[cfg(windows)]
+const SHORTCUT_NAME: &str = "LeanDeck.lnk";
 
 #[cfg(windows)]
 mod imp {
-    use super::{RUN_KEY, VALUE_NAME};
+    use super::{LEGACY_RUN_KEY, LEGACY_VALUE_NAME, SHORTCUT_NAME};
+    use std::path::PathBuf;
+    use std::process::Command;
+
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 打开 Run 键。`write` 为真时要写权限。
-    fn open(write: bool) -> Option<windows_sys::Win32::System::Registry::HKEY> {
-        let path = wide(RUN_KEY);
+    /// 当前用户的启动文件夹。
+    fn startup_dir() -> PathBuf {
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+        appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+    }
+
+    fn shortcut_path() -> PathBuf {
+        startup_dir().join(SHORTCUT_NAME)
+    }
+
+    /// 删掉旧版本写在 Run 键里的条目。没有也算是成功。
+    fn remove_legacy_run_value() -> Result<(), String> {
+        let path = wide(LEGACY_RUN_KEY);
         let mut key = std::ptr::null_mut();
-        let access = if write {
-            KEY_SET_VALUE | KEY_QUERY_VALUE
-        } else {
-            KEY_QUERY_VALUE
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            )
         };
-        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, access, &mut key) };
-        if rc == ERROR_SUCCESS {
-            Some(key)
+        if rc != ERROR_SUCCESS {
+            // 打不开 Run 键（极罕见）不代表快捷方式方案失败，忽略即可。
+            return Ok(());
+        }
+        let name = wide(LEGACY_VALUE_NAME);
+        let rc = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+        unsafe { RegCloseKey(key) };
+        if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
+            Ok(())
         } else {
-            None
+            Err(format!("清理旧注册表启动项失败（代码 {rc}）"))
         }
     }
 
     pub fn is_enabled() -> bool {
-        let Some(key) = open(false) else {
-            return false;
-        };
-        let name = wide(VALUE_NAME);
-        let mut size = 0u32;
-        let rc = unsafe {
-            RegQueryValueExW(
-                key,
-                name.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        };
-        unsafe { RegCloseKey(key) };
-        rc == ERROR_SUCCESS
+        shortcut_path().is_file()
     }
 
     pub fn set_enabled(on: bool) -> Result<(), String> {
-        // 先取路径再开注册表键：`current_exe` 失败时要提前返回，
-        // 那时还没拿到 HKEY，就不会漏掉 RegCloseKey。
-        // HKEY 是裸指针，没有 Drop，任何一条 `open(true)` 之后的早退都会泄漏句柄。
-        let exe = if on {
-            Some(std::env::current_exe().map_err(|e| format!("取不到自身路径：{e}"))?)
-        } else {
-            None
-        };
+        // 不管开还是关，都先把旧版 Run 键条目清掉：
+        // 开着时清是为了不重复启动，关着时清是为了彻底关干净。
+        let _ = remove_legacy_run_value();
 
-        let Some(key) = open(true) else {
-            return Err("打不开注册表 Run 键".to_owned());
-        };
-        let name = wide(VALUE_NAME);
-
-        if let Some(exe) = exe {
-            // 带引号：路径含空格时（"C:\Program Files\..."）不带引号会被
-            // 拆成多个参数，开机时启动失败。
-            let value = format!("\"{}\"", exe.display());
-            let data = wide(&value);
-
-            let rc = unsafe {
-                RegSetValueExW(
-                    key,
-                    name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data.as_ptr() as *const u8,
-                    (data.len() * std::mem::size_of::<u16>()) as u32,
-                )
-            };
-            unsafe { RegCloseKey(key) };
-            if rc == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(format!("写注册表失败（代码 {rc}）"))
+        let lnk = shortcut_path();
+        if !on {
+            if lnk.exists() {
+                std::fs::remove_file(&lnk).map_err(|e| format!("删除启动快捷方式失败：{e}"))?;
             }
-        } else {
-            let rc = unsafe { RegDeleteValueW(key, name.as_ptr()) };
-            unsafe { RegCloseKey(key) };
-            // 值本来就不存在也算成功。
-            if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(format!("删注册表值失败（代码 {rc}）"))
-            }
+            return Ok(());
         }
+
+        let exe = std::env::current_exe().map_err(|e| format!("取不到自身路径：{e}"))?;
+        let dir = exe
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| exe.clone());
+
+        std::fs::create_dir_all(startup_dir()).map_err(|e| format!("创建启动文件夹失败：{e}"))?;
+
+        // PowerShell 单引号字符串里只需把单引号翻倍。
+        let quote = |s: &str| s.replace('\'', "''");
+        let script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $s = $ws.CreateShortcut('{}'); \
+             $s.TargetPath = '{}'; \
+             $s.WorkingDirectory = '{}'; \
+             $s.Description = 'LeanDeck'; \
+             $s.Save()",
+            quote(&lnk.to_string_lossy()),
+            quote(&exe.to_string_lossy()),
+            quote(&dir.to_string_lossy()),
+        );
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 PowerShell 创建快捷方式失败：{e}"))?;
+
+        if !out.status.success() || !lnk.is_file() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("创建启动快捷方式失败：{}", stderr.trim()));
+        }
+        Ok(())
     }
 }
 
@@ -133,8 +161,8 @@ pub use imp::{is_enabled, set_enabled};
 mod tests {
     use super::{is_enabled, set_enabled};
 
-    /// 这个测试动的是真实注册表。用 Drop 守卫还原，断言失败 panic 时也会跑，
-    /// 否则一次测试失败就会把用户自己的自启设置留在错误状态。
+    /// 这个测试动的是真实的启动文件夹。用 Drop 守卫还原，断言失败 panic 时
+    /// 也会跑，否则一次测试失败就会把用户自己的自启设置留在错误状态。
     struct Restore(bool);
 
     impl Drop for Restore {
@@ -145,13 +173,13 @@ mod tests {
 
     // 默认不跑：它会改用户真实的开机自启项。手动跑 `cargo test -- --ignored`。
     #[test]
-    #[ignore = "会改真实注册表，需手动执行 cargo test -- --ignored"]
-    fn toggle_writes_run_key() {
+    #[ignore = "会改真实启动文件夹，需手动执行 cargo test -- --ignored"]
+    fn toggle_writes_startup_shortcut() {
         let before = is_enabled();
         let _guard = Restore(before);
 
         set_enabled(true).expect("开启自启应成功");
-        assert!(is_enabled(), "写入后应读到已开启");
+        assert!(is_enabled(), "创建后应读到已开启");
 
         set_enabled(false).expect("关闭自启应成功");
         assert!(!is_enabled(), "删除后应读到已关闭");

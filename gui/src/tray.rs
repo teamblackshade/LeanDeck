@@ -69,7 +69,7 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallWindowProcW, CreatePopupMenu, DestroyMenu, GWLP_WNDPROC, GetCursorPos,
-        HMENU, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW,
+        HICON, HMENU, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW,
         SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TPM_RETURNCMD, TPM_RIGHTBUTTON,
         WM_APP, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WNDPROC,
     };
@@ -220,12 +220,52 @@ mod imp {
         data.uID = 1;
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        data.hIcon = tray_icon().unwrap_or_else(|| unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) });
 
         let tip = wide("LeanDeck");
         let n = tip.len().min(data.szTip.len());
         data.szTip[..n].copy_from_slice(&tip[..n]);
         data
+    }
+
+    /// 从编进二进制的 ICO 里加载托盘图标。
+    ///
+    /// `LoadImageW` 只认文件路径，不认内存，所以先把 ICO 落到临时目录再读。
+    /// 用固定文件名 + 先写后读：同一个进程只做一次，开销可忽略。
+    /// 加载失败返回 `None`，调用方退回系统默认图标——托盘宁可丑也不能没有。
+    fn tray_icon() -> Option<HICON> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadImageW,
+        };
+
+        static CACHED: AtomicIsize = AtomicIsize::new(0);
+        let cached = CACHED.load(Ordering::Relaxed);
+        if cached != 0 {
+            return Some(cached as HICON);
+        }
+
+        // 图标资源编进 exe；落盘位置跟日志同目录，避免污染用户桌面。
+        let path = crate::log_dir().join("leandeck-tray.ico");
+        if std::fs::write(&path, include_bytes!("../assets/icon.ico")).is_err() {
+            return None;
+        }
+
+        let wide_path = wide(&path.to_string_lossy());
+        let icon = unsafe {
+            LoadImageW(
+                std::ptr::null_mut(),
+                wide_path.as_ptr(),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        };
+        if icon.is_null() {
+            return None;
+        }
+        CACHED.store(icon as isize, Ordering::Relaxed);
+        Some(icon as HICON)
     }
 
     pub fn install(hwnd: isize) -> bool {

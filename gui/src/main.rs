@@ -10,6 +10,7 @@
 mod app;
 mod autostart;
 mod editor;
+mod icon;
 mod schema_form;
 mod sink;
 mod tray;
@@ -62,12 +63,19 @@ fn main() -> eframe::Result<()> {
     });
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // 窗口尺寸直接影响 GL 帧缓冲（实测 1100×720 → 400×300 省 7 MB）。
-            // 默认给一个够用但不浪费的尺寸。
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([820.0, 520.0])
-            .with_title("LeanDeck"),
+        viewport: {
+            let mut vp = egui::ViewportBuilder::default()
+                // 窗口尺寸直接影响 GL 帧缓冲（实测 1100×720 → 400×300 省 7 MB）。
+                // 默认给一个够用但不浪费的尺寸。
+                .with_inner_size([960.0, 640.0])
+                .with_min_inner_size([820.0, 520.0])
+                .with_title("LeanDeck");
+            // 窗口/任务栏图标。解不出来就不设，退回系统默认。
+            if let Some(icon) = icon::window_icon() {
+                vp = vp.with_icon(icon);
+            }
+            vp
+        },
         ..Default::default()
     };
 
