@@ -1351,8 +1351,16 @@ impl LeanDeckApp {
                         ui.end_row();
 
                         ui.label("开机自动启动");
-                        if ui.checkbox(&mut s.autolaunch, "").changed() {
-                            changed = true;
+                        // 以注册表为准：`Settings.autolaunch` 只是记录，注册表才是事实。
+                        let mut on = crate::autostart::is_enabled();
+                        if ui.checkbox(&mut on, "").changed() {
+                            match crate::autostart::set_enabled(on) {
+                                Ok(()) => {
+                                    s.autolaunch = on;
+                                    changed = true;
+                                }
+                                Err(e) => self.error(format!("设置自启失败：{e}")),
+                            }
                         }
                         ui.end_row();
 

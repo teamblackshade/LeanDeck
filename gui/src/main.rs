@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod autostart;
 mod editor;
 mod schema_form;
 mod sink;
