@@ -59,30 +59,7 @@ static PENDING: LazyLock<RwLock<HashMap<String, path::PathBuf>>> = LazyLock::new
 /// 已发出 spawn 请求的插件，防止并发重复拉起。
 static STARTING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
-/// GUI 是否在前台可见/聚焦。只有用户正在操作时才预热相邻页的插件；
-/// 窗口收进托盘后不预热，并且闲置宽限期缩到 2 秒，保证后台占用尽快降下来。
-static UI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_ui_active(active: bool) {
-	UI_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// 切走后插件保留多久再停。
-///
-/// 以前一切页立刻 kill：翻到 Companion 页每次都要重新启动 node、重新握手，
-/// 会卡几秒。现在给一个宽限期——来回翻页时插件还热着，直接可用；
-/// 停在同一页超过宽限期才回收内存。GUI 不在前台（收进托盘）时缩短到 2 秒。
-const PLUGIN_IDLE_GRACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-const PLUGIN_IDLE_GRACE_HIDDEN: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// 切页后延迟多久预热相邻页会用到的插件。
-const PREWARM_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
-
-/// 对账代数：每次切页 +1。旧的回收任务发现代数变了就直接退出。
-static RECONCILE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// 哪些插件的入口是 Node 脚本（冷启动要几百毫秒到几秒，值得预热）。
-/// Rust 原生插件启动很快，不预热，省得白占内存。
+/// 哪些插件的入口是 Node 脚本（用于日志与诊断）。
 static NODE_PLUGINS: LazyLock<RwLock<std::collections::HashSet<String>>> =
 	LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
 
@@ -775,9 +752,9 @@ async fn stop_inactive_plugins(active: &std::collections::HashSet<String>) {
 
 /// 当前 profile 所在页组里「其它页」会用到的插件 uuid。
 ///
-/// 一开始只取前后相邻页，但页切换器允许从第 1 页直接点第 3 页，那样仍然
-/// 冷启动。页组通常就几页，直接覆盖全部兄弟页：窗口开着时把组内会用到的
-/// Node 插件都预热好；窗口收进托盘后闲置插件很快被回收。
+/// 目前按需启停是「切走立刻停」，这个集合暂时不参与调度，保留给
+/// 将来需要时（例如只预热某个指定页）使用。
+#[allow(dead_code)]
 async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
 	let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
 	let mut out = std::collections::HashSet::new();
@@ -804,56 +781,17 @@ async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
 	out
 }
 
-/// 让运行中的插件集合与「所有设备当前选中页用到的插件」对齐。
+/// 切页后立即停用不再被引用的插件。
 ///
-/// 1. 当前页缺的插件立刻拉起；
-/// 2. 不再被引用的插件不立刻杀，留宽限期（快速来回翻页时还热着）；
-/// 3. 前台停留片刻后，预热同页组其它页会用到的 Node 插件，
-///    从任意页点进 Companion 页都已就绪。
+/// 试过「保留宽限期 + 预热相邻页」来消除翻到 Companion 页的冷启动等待，
+/// 但那样窗口开着时 Companion 的 node 会一直常驻（+25 MB 私有内存）。
+/// 取舍是宁可接受一次冷启动，也不要常驻。
 pub async fn sync_to_active_profiles() {
-	let epoch = RECONCILE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 	let active = active_plugin_set().await;
 	for uuid in &active {
 		let _ = ensure_plugin_started(uuid).await;
 	}
-
-	tokio::spawn(async move {
-		let started = std::time::Instant::now();
-		loop {
-			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-			if RECONCILE_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
-				return;
-			}
-			let limit = if UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-				PLUGIN_IDLE_GRACE_ACTIVE
-			} else {
-				PLUGIN_IDLE_GRACE_HIDDEN
-			};
-			if started.elapsed() >= limit {
-				break;
-			}
-		}
-		let active = active_plugin_set().await;
-		stop_inactive_plugins(&active).await;
-	});
-
-	if UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-		tokio::spawn(async move {
-			tokio::time::sleep(PREWARM_DELAY).await;
-			if RECONCILE_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
-				|| !UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-			{
-				return;
-			}
-			let node_plugins = NODE_PLUGINS.read().await.clone();
-			for uuid in neighbor_plugin_set().await {
-				// 只预热 Node 插件：重进程冷启动慢；Rust 插件随用随起足够快。
-				if node_plugins.contains(&uuid) {
-					let _ = ensure_plugin_started(&uuid).await;
-				}
-			}
-		});
-	}
+	stop_inactive_plugins(&active).await;
 }
 
 /// 让本进程的子插件释放工作集（收进托盘时调用）。私有提交不变，但

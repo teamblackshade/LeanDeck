@@ -1662,9 +1662,6 @@ impl eframe::App for LeanDeckApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let focused = ctx.input(|i| i.focused);
         self.visible.store(focused, Ordering::Relaxed);
-        // 窗口还开着（没被收进托盘）就允许预热相邻页插件；隐藏时
-        // close_requested 分支会把它置回 false，并尽快回收闲置插件。
-        leandeck_core::plugin::set_ui_active(true);
 
         self.drain_events();
 
@@ -1756,7 +1753,6 @@ impl eframe::App for LeanDeckApp {
         if self.tray_ok && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            leandeck_core::plugin::set_ui_active(false);
             // 藏起来之后不会再画键面：把纹理和渲染缓存一并放掉，再让下一帧
             // 处理纹理删除，随后修剪工作集。
             self.textures.clear();
