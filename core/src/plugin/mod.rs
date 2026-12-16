@@ -49,6 +49,16 @@ enum PluginInstance {
 pub static DEVICE_NAMESPACES: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 static INSTANCES: LazyLock<Mutex<HashMap<String, PluginInstance>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// 已登记清单、但还没起进程的插件：uuid → 安装目录。
+///
+/// 启动时不把所有插件都拉起来（Companion 的 node 进程常驻 ~30 MB，
+/// 四个内置插件 ~17 MB）。只有当前页真的用到某个插件时才 spawn，
+/// 切走后停掉——「按需启动」。
+static PENDING: LazyLock<RwLock<HashMap<String, path::PathBuf>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// 已发出 spawn 请求的插件，防止并发重复拉起。
+static STARTING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
 /// 全局 spawn 请求发送端。`initialise_plugins()` 初始化，之后各处共用。
 static SPAWNER: std::sync::OnceLock<mpsc::Sender<SpawnRequest>> = std::sync::OnceLock::new();
 
@@ -95,7 +105,10 @@ fn attach_parent_death_signal(command: &mut Command) {
 pub type SpawnRequest = Box<dyn FnOnce() -> Result<(String, PluginChildType, Command), anyhow::Error> + Send>;
 
 /// Initialise a plugin from a given directory.
-pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<SpawnRequest>) -> anyhow::Result<()> {
+///
+/// `eager = false` 只登记清单（动作库、类别照常可见），不起进程；
+/// 等 [`ensure_plugin_started`] 被调用时才真正 spawn。
+pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<SpawnRequest>, eager: bool) -> anyhow::Result<()> {
 	// 插件 id 一律**不带** `.sdPlugin` 后缀。
 	//
 	// 目录名带后缀（`com.teamblackshade.media-keys.sdPlugin`），但 profile 里
@@ -191,6 +204,13 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 		DEVICE_NAMESPACES.write().await.insert(namespace, plugin_uuid.to_owned());
 	}
 
+	// 按需启动：只登记，不 spawn。记下目录，真正用到时再走完整的
+	// initialise_plugin(..., eager = true)。
+	if !eager {
+		PENDING.write().await.insert(plugin_uuid.clone(), path.clone());
+		return Ok(());
+	}
+
 	#[cfg(target_os = "windows")]
 	let platform = "windows";
 	#[cfg(target_os = "macos")]
@@ -275,6 +295,9 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 				command
 					.current_dir(path)
 					.args(extra_args)
+					// 小插件不需要 Node 默认的大堆：压低老生代/新生代上限，少提交几 MB 私有内存。
+					.arg("--max-old-space-size=96")
+					.arg("--max-semi-space-size=2")
 					.arg(code_path)
 					.args(args)
 					.arg(serde_json::to_string(&info)?)
@@ -386,6 +409,7 @@ pub async fn deactivate_plugin(_app: &dyn crate::UiSink, uuid: &str) -> Result<(
 	crate::application_watcher::stop_monitoring(uuid).await;
 
 	if let Some(instance) = INSTANCES.lock().await.remove(uuid) {
+		STARTING.lock().await.remove(uuid);
 		match instance {
 			PluginInstance::Webview => {
 				// core 不托管 webview 窗口，由 UI 层负责关闭。
@@ -507,7 +531,7 @@ pub fn initialise_plugins() {
 			if metadata.is_dir() {
 				let spawner_tx = tx.clone();
 				tokio::spawn(async move {
-					if let Err(error) = initialise_plugin(path.clone(), spawner_tx).await {
+					if let Err(error) = initialise_plugin(path.clone(), spawner_tx, false).await {
 						warn!("Failed to initialise plugin at {}: {:#}", path.display(), error);
 					}
 				});
@@ -569,12 +593,167 @@ pub async fn start_plugins_in(dir: &std::path::Path) {
 		let tx = tx.clone();
 		let path = path.clone();
 		tokio::spawn(async move {
-			if let Err(error) = initialise_plugin(path.clone(), tx).await {
+			if let Err(error) = initialise_plugin(path.clone(), tx, true).await {
 				warn!("Failed to start imported plugin at {}: {:#}", path.display(), error);
 			}
 		});
 	}
 }
+
+/// 把一个实例（含多项操作的子动作）用到的插件 uuid 收进 `out`。
+fn collect_instance_plugins(instance: &crate::shared::ActionInstance, out: &mut std::collections::HashSet<String>) {
+	let plugin = instance.action.plugin.as_str();
+	if !plugin.is_empty()
+		&& !plugin.starts_with("com.elgato.streamdeck")
+		&& plugin != "opendeck"
+		&& !plugin.starts_with("opendeck.")
+		&& !is_html_only_plugin(plugin)
+	{
+		out.insert(plugin.to_owned());
+	}
+	if let Some(children) = &instance.children {
+		for child in children {
+			collect_instance_plugins(child, out);
+		}
+	}
+}
+
+/// 收集一个 profile 里全部键/旋钮/信息条用到的插件 uuid。
+pub fn profile_plugins(profile: &crate::shared::Profile) -> std::collections::HashSet<String> {
+	let mut out = std::collections::HashSet::new();
+	for instance in profile
+		.keys
+		.iter()
+		.flatten()
+		.chain(profile.sliders.iter().flatten())
+		.chain(profile.infobars.iter().flatten())
+	{
+		collect_instance_plugins(instance, &mut out);
+	}
+	out
+}
+
+/// 启动某个已登记清单的插件进程。
+///
+/// 幂等：已在跑或正在启动时直接返回 `true`。只登记过清单（PENDING）的
+/// 插件在这里才真正 spawn；清单登记是异步的，刚启动那几百毫秒里会
+/// 短暂等待它落位。
+pub async fn ensure_plugin_started(uuid: &str) -> bool {
+	if INSTANCES.lock().await.contains_key(uuid) || STARTING.lock().await.contains(uuid) {
+		return true;
+	}
+	let Some(tx) = SPAWNER.get().cloned() else {
+		return false;
+	};
+
+	let mut path = None;
+	for _ in 0..20 {
+		path = PENDING.read().await.get(uuid).cloned();
+		if path.is_some() {
+			break;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+	let Some(path) = path else {
+		return false;
+	};
+
+	{
+		let mut starting = STARTING.lock().await;
+		if starting.contains(uuid) || INSTANCES.lock().await.contains_key(uuid) {
+			return true;
+		}
+		starting.insert(uuid.to_owned());
+	}
+
+	match initialise_plugin(path, tx, true).await {
+		Ok(()) => {
+			log::info!("按需启动插件: {uuid}");
+			true
+		}
+		Err(error) => {
+			STARTING.lock().await.remove(uuid);
+			warn!("按需启动插件失败 {uuid}: {error:#}");
+			false
+		}
+	}
+}
+
+/// 当前 profile 用到的插件必须已在跑（willAppear 会排队到注册后再补发）。
+pub async fn ensure_for_profile(profile: &crate::shared::Profile) {
+	for uuid in profile_plugins(profile) {
+		let _ = ensure_plugin_started(&uuid).await;
+	}
+}
+
+/// 让运行中的插件集合与「所有设备当前选中页用到的插件」对齐：
+/// 缺的启动，不再被任何当前页引用的停掉。
+///
+/// 切页后调用。插件进程只在被用到时存在，闲置页面的插件不占内存。
+pub async fn sync_to_active_profiles() {
+	let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
+	let mut active = std::collections::HashSet::new();
+	for device in device_ids {
+		let profile = {
+			let mut locks = crate::store::profiles::acquire_locks_mut().await;
+			let Some(dev) = crate::shared::DEVICES.get(&device).map(|d| d.clone()) else {
+				continue;
+			};
+			let Ok(selected) = locks.device_stores.get_selected_profile(&device) else {
+				continue;
+			};
+			locks
+				.profile_stores
+				.get_profile_store(&dev, &selected)
+				.ok()
+				.map(|store| store.value.clone())
+		};
+		if let Some(profile) = profile {
+			active.extend(profile_plugins(&profile));
+		}
+	}
+
+	for uuid in &active {
+		let _ = ensure_plugin_started(uuid).await;
+	}
+
+	let running: Vec<String> = INSTANCES.lock().await.keys().cloned().collect();
+	for uuid in running {
+		if !active.contains(&uuid) {
+			match deactivate_plugin(crate::ui(), &uuid).await {
+				Ok(()) => log::info!("按需停用插件: {uuid}"),
+				Err(error) => warn!("停用闲置插件失败 {uuid}: {error}"),
+			}
+		}
+	}
+}
+
+/// 让本进程的子插件释放工作集（收进托盘时调用）。私有提交不变，但
+/// 物理驻留页还给系统。
+#[cfg(windows)]
+pub fn trim_child_working_sets() {
+	use std::os::windows::io::AsRawHandle;
+	use windows_sys::Win32::Foundation::HANDLE;
+	use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+
+	let Ok(mut instances) = INSTANCES.try_lock() else {
+		return;
+	};
+	for instance in instances.values_mut() {
+		let child = match instance {
+			PluginInstance::Node(child) | PluginInstance::Native(child) | PluginInstance::Wine(child) => child,
+			PluginInstance::Webview => continue,
+		};
+		let handle = child.as_raw_handle() as HANDLE;
+		// SAFETY: handle 是存活的子进程句柄；(-1, -1) 是文档规定的「尽量修剪」写法。
+		unsafe {
+			SetProcessWorkingSetSizeEx(handle, usize::MAX, usize::MAX, 0);
+		}
+	}
+}
+
+#[cfg(not(windows))]
+pub fn trim_child_working_sets() {}
 
 /// Start the WebSocket server that plugins communicate with.
 async fn init_websocket_server() {

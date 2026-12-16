@@ -66,4 +66,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    # 托盘隐藏时修剪插件子进程工作集
+    "Win32_System_Threading",
+    "Win32_System_Memory",
 ] }

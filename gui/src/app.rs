@@ -37,7 +37,8 @@ use leandeck_core::store::Settings;
 use crate::editor::{ActionEditor, EditorOutcome};
 use crate::sink::UiEvent;
 
-const TEXTURE_LIMIT: usize = 512;
+// 键面纹理缓存按「键位」存，条目数 = 见过的键位数（三页约 96 个），
+// 不再需要单独的条数上限。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -83,8 +84,12 @@ pub struct LeanDeckApp {
     status: String,
     status_is_error: bool,
 
-    textures: HashMap<String, egui::TextureHandle>,
-    texture_order: Vec<String>,
+    /// 键面纹理缓存：`设备.页.控制器.位置.子序号` → (内容签名, 纹理)。
+    ///
+    /// 按键位存而不是按签名存：时钟/监控键每次刷新都会产生新签名，
+    /// 按签名存旧纹理永远留在显存里（512 张 ≈ 40 MB）。按位置存则每次
+    /// 直接替换旧纹理，条目数 = 见过的键位数，天然有界。
+    textures: HashMap<String, (String, egui::TextureHandle)>,
     /// 侧栏品牌 logo 的纹理句柄。只解码一次，之后一直复用。
     brand: Option<egui::TextureHandle>,
 
@@ -150,7 +155,6 @@ impl LeanDeckApp {
             status: String::new(),
             status_is_error: false,
             textures: HashMap::new(),
-            texture_order: Vec::new(),
             brand: None,
             new_profile_name: String::new(),
             rename_buffer: String::new(),
@@ -267,11 +271,16 @@ impl LeanDeckApp {
                     leandeck_core::events::frontend::profiles::get_page_group(&device, &p.id).await
                 });
 
+                // 换了页就把旧页的键面纹理放掉（GPU 纹理随 TextureHandle drop 释放）。
+                if self.profile.as_ref().map(|old| &old.id) != Some(&p.id) {
+                    self.textures.clear();
+                }
                 self.profile = Some(p);
             }
             Err(e) => {
                 self.profile = None;
                 self.page_group.clear();
+                self.textures.clear();
                 self.error(format!("读取 profile 失败: {}", e.description));
             }
         }
@@ -453,28 +462,26 @@ impl LeanDeckApp {
     /// 纹理按内容签名缓存：签名不变就直接复用，不重建纹理。
     fn key_texture(&mut self, ctx: &egui::Context, inst: &ActionInstance) -> Option<egui::TextureHandle> {
         let rendered = leandeck_core::key_render::render_canvas_cached(inst)?;
+        let key = inst.context.to_string();
 
-        // 签名里已经含了设备/页/键位，直接当纹理键用。
-        if let Some(t) = self.textures.get(&rendered.signature) {
-            return Some(t.clone());
+        // 签名没变就复用旧纹理；变了就重建并**替换**旧条目（旧纹理自动释放）。
+        if let Some((sig, handle)) = self.textures.get(&key)
+            && *sig == rendered.signature
+        {
+            return Some(handle.clone());
         }
 
         let size = [rendered.canvas.width() as usize, rendered.canvas.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, rendered.canvas.as_raw());
 
         let handle = ctx.load_texture(
-            format!("key{}", self.texture_order.len()),
+            format!("key_{key}"),
             image,
             egui::TextureOptions::LINEAR,
         );
 
-        self.textures.insert(rendered.signature.clone(), handle.clone());
-        self.texture_order.push(rendered.signature);
-
-        while self.texture_order.len() > TEXTURE_LIMIT {
-            let victim = self.texture_order.remove(0);
-            self.textures.remove(&victim);
-        }
+        self.textures
+            .insert(key, (rendered.signature, handle.clone()));
 
         Some(handle)
     }
@@ -1746,6 +1753,17 @@ impl eframe::App for LeanDeckApp {
         if self.tray_ok && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // 藏起来之后不会再画键面：把纹理和渲染缓存一并放掉，再让下一帧
+            // 处理纹理删除，随后修剪工作集。
+            self.textures.clear();
+            leandeck_core::key_render::clear_render_cache();
+            ctx.request_repaint();
+            // 等系统把隐藏动画走完，再把本进程和插件子进程的工作集还给系统
+            // （私有提交不变，驻留物理页大降）。
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                trim_working_sets();
+            });
         }
     }
 
@@ -1757,6 +1775,21 @@ impl eframe::App for LeanDeckApp {
         }
     }
 }
+
+/// 把本进程和插件子进程的工作集尽量还给系统。
+#[cfg(windows)]
+fn trim_working_sets() {
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: 当前进程伪句柄，(-1, -1) 即文档规定的「尽量修剪」。
+    unsafe {
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+    leandeck_core::plugin::trim_child_working_sets();
+}
+
+#[cfg(not(windows))]
+fn trim_working_sets() {}
 
 /// 装中文字体（egui 自带字体没有 CJK）。
 ///
@@ -1796,16 +1829,17 @@ fn install_fonts(ctx: &egui::Context) {
     };
 
     let mut fonts = egui::FontDefinitions::default();
+    // 只保留图标字体兜底（⚙ ★ ☰ 之类），去掉自带的 Ubuntu/Hack/NotoEmoji：
+    // 文本一律走微软雅黑，少解析三套字体、少占几 MB 字形缓存。
+    fonts.font_data.retain(|name, _| name == "emoji-icon-font");
     fonts.font_data.insert(
         "cjk".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(bytes)),
     );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("cjk".to_owned());
+        let list = fonts.families.entry(family).or_default();
+        list.retain(|name| name == "emoji-icon-font");
+        list.insert(0, "cjk".to_owned());
     }
     ctx.set_fonts(fonts);
 }

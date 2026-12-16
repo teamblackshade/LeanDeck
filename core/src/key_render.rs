@@ -24,14 +24,22 @@ use crate::shared::ActionInstance;
 /// 像没通电。这个值接近 Elgato 官方默认键面的观感。
 const DEFAULT_KEY_BACKGROUND: Rgba<u8> = Rgba([38, 38, 38, 255]);
 
-/// 渲染缓存上限。
+/// 渲染缓存上限（按「设备/页/键位」分条，不是按内容签名）。
 ///
-/// 32 键的板子最多 32 条，加几个 profile 也就一百多条，512 足够。
-/// 每条缓存是一张 144×144 的 RGBA，约 83 KB，512 条上限约 42 MB——
-/// 实际上到不了，因为按「键位 + 内容签名」分条，同一键改内容会覆盖。
-const RENDER_CACHE_LIMIT: usize = 512;
+/// 之前按内容签名存、到 1024 条才整体清空：时钟键每分钟一个新签名，
+/// 硬件监控键每秒一个新签名，旧签名永远不淘汰——长跑几小时能吃掉
+/// 几十 MB。现在每个键位只保留「当前这一张」，新内容直接覆盖旧条目，
+/// 条目数 = 见过的键位数，天然有界。
+const RENDER_CACHE_LIMIT: usize = 256;
 
-/// 渲染缓存：`键位+签名` → 画布。
+struct CacheEntry {
+    signature: String,
+    canvas: std::sync::Arc<RgbaImage>,
+    /// 最近一次被 GUI 命中的序号，逼近上限时淘汰最久未用的。
+    tick: u64,
+}
+
+/// 渲染缓存：`设备.页.控制器.位置.子序号` → 当前画布。
 ///
 /// ## 为什么需要
 ///
@@ -39,17 +47,12 @@ const RENDER_CACHE_LIMIT: usize = 512;
 /// （时钟还要取天气）、编码。硬件只在「键面变了」的时候调一次，没问题。
 /// 但 GUI 是**每帧**重绘，60 帧/秒 × 32 键 = 每秒近两千次，会把界面拖死。
 ///
-/// 所以缓存一层：内容签名不变就直接复用上一帧的画布。存 `Arc` 是为了让
-/// GUI 和缓存共享同一份像素，不用每帧克隆 83 KB × 32。
+/// 所以缓存一层：键位不变且内容签名不变就直接复用上一张画布。存 `Arc`
+/// 是为了让 GUI 和缓存共享同一份像素，不用每帧克隆 83 KB × 32。
 static RENDER_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<RgbaImage>>>,
+    std::sync::Mutex<std::collections::HashMap<String, CacheEntry>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-/// 缓存条目数到这个值就整体清空重建。
-///
-/// 比实现 LRU 简单，而重建一次最多也就几十张图。取上限的两倍，避免
-/// 每次刚满就清，造成频繁重建。
-const RENDER_CACHE_HARD_LIMIT: usize = RENDER_CACHE_LIMIT * 2;
+static RENDER_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 一张渲染好的键面，带它的内容签名。
 ///
@@ -140,29 +143,51 @@ fn render_signature(instance: &ActionInstance) -> String {
     sig
 }
 
+/// 清空键面渲染缓存。切页时调用：旧页的画布不再显示，没必要继续占内存。
+pub fn clear_render_cache() {
+    if let Ok(mut cache) = RENDER_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// 带缓存的画布渲染。
 ///
 /// GUI 每帧调用这个，硬件走 [`render_instance`]。两者画出来的像素完全
 /// 一致——GUI 用同一份画布，只是不经过 JPEG 编码。
 pub fn render_canvas_cached(instance: &ActionInstance) -> Option<RenderedKey> {
+    let key = instance.context.to_string();
     let signature = render_signature(instance);
+    let tick = RENDER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    if let Ok(cache) = RENDER_CACHE.lock()
-        && let Some(canvas) = cache.get(&signature)
+    if let Ok(mut cache) = RENDER_CACHE.lock()
+        && let Some(entry) = cache.get_mut(&key)
+        && entry.signature == signature
     {
+        entry.tick = tick;
         return Some(RenderedKey {
             signature,
-            canvas: canvas.clone(),
+            canvas: entry.canvas.clone(),
         });
     }
 
     let canvas = std::sync::Arc::new(render_canvas(instance)?);
 
     if let Ok(mut cache) = RENDER_CACHE.lock() {
-        if cache.len() >= RENDER_CACHE_HARD_LIMIT {
-            cache.clear();
+        // 新键位且已满：淘汰最久没被 GUI 看到的那一条。
+        if !cache.contains_key(&key) && cache.len() >= RENDER_CACHE_LIMIT
+            && let Some(victim) = cache.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone())
+        {
+            cache.remove(&victim);
         }
-        cache.insert(signature.clone(), canvas.clone());
+        // 同键位新内容：覆盖旧条目，不新增。
+        cache.insert(
+            key,
+            CacheEntry {
+                signature: signature.clone(),
+                canvas: canvas.clone(),
+                tick,
+            },
+        );
     }
 
     Some(RenderedKey { signature, canvas })

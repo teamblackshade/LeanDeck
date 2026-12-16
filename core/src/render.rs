@@ -27,7 +27,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use image::RgbaImage;
 pub use image::Rgba;
 
@@ -43,11 +43,11 @@ pub enum Weight {
 
 /// 一个已加载的字体（内存映射，不复制字节）。
 pub struct Loaded {
-    font: FontVec,
+    font: FontArc,
 }
 
 impl std::ops::Deref for Loaded {
-    type Target = FontVec;
+    type Target = FontArc;
     fn deref(&self) -> &Self::Target {
         &self.font
     }
@@ -93,7 +93,7 @@ pub fn font() -> Option<Arc<Loaded>> {
         };
         let leaked: &'static memmap2::Mmap = Box::leak(Box::new(map));
         let bytes: &'static [u8] = &leaked[..];
-        if let Ok(font) = FontVec::try_from_vec_and_index(bytes.to_vec(), 0) {
+        if let Ok(font) = FontArc::try_from_slice(bytes) {
             loaded = Some(Arc::new(Loaded { font }));
             break;
         }
@@ -276,7 +276,7 @@ pub fn draw_text(canvas: &mut RgbaImage, spec: &TextSpec<'_>) {
 /// 光栅化单个字形到画布。
 fn rasterise(
     canvas: &mut RgbaImage,
-    font: &FontVec,
+    font: &FontArc,
     ch: char,
     px: f32,
     pen_x: f32,

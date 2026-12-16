@@ -125,6 +125,12 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	// 所以先让插件重画，再补内置动作。
 	crate::device_sleep::repaint_after_wake(&device).await.ok();
 
+	// 插件按需启停：新页用到的拉起，不再被任何设备当前页引用的停掉。
+	crate::plugin::sync_to_active_profiles().await;
+
+	// 旧页的键面画布不再显示，缓存直接清掉，避免来回翻几页就多占几 MB。
+	crate::key_render::clear_render_cache();
+
 	Ok(())
 }
 pub async fn delete_profile(device: String, profile: String) {

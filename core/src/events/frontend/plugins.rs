@@ -106,14 +106,14 @@ pub async fn install_plugin(app: &dyn crate::UiSink, url: Option<String>, file: 
 	if let Err(error) = crate::zip_extract::extract(std::io::Cursor::new(bytes), &config_dir.join("plugins"), Some(&id)) {
 		log::error!("Failed to unzip file: {}", error);
 		let _ = fs::rename(&temp, &actual).await;
-		let _ = initialise_plugin(actual, tx).await;
+		let _ = initialise_plugin(actual, tx, true).await;
 		return Err(anyhow::Error::from(error).into());
 	}
-	if let Err(error) = initialise_plugin(actual.clone(), tx.clone()).await {
+	if let Err(error) = initialise_plugin(actual.clone(), tx.clone(), true).await {
 		log::warn!("Failed to initialise plugin at {}: {}", actual.display(), error);
 		let _ = fs::remove_dir_all(&actual).await;
 		let _ = fs::rename(&temp, &actual).await;
-		let _ = initialise_plugin(actual, tx).await;
+		let _ = initialise_plugin(actual, tx, true).await;
 		return Err(error.into());
 	}
 	let _ = fs::remove_dir_all(config_dir.join("temp")).await;
@@ -148,7 +148,7 @@ pub async fn remove_plugin(app: &dyn crate::UiSink, id: String) -> Result<(), Er
 pub async fn reload_plugin(app: &dyn crate::UiSink, id: String) {
 	let _ = deactivate_plugin(app, &id).await;
 	let tx = crate::plugin::spawner_tx();
-	let _ = initialise_plugin(config_dir().join("plugins").join(&id), tx).await;
+	let _ = initialise_plugin(config_dir().join("plugins").join(&id), tx, true).await;
 
 	let locks = acquire_locks().await;
 	let all = locks.profile_stores.all_from_plugin(&id);

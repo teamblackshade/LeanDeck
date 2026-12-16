@@ -44,6 +44,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   # 托盘：Shell_NotifyIconW / NOTIFYICONDATAW
   "Win32_UI_Shell",
+  # 收进托盘后修剪工作集
+  "Win32_System_Threading",
+    "Win32_System_Memory",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
