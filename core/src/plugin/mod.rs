@@ -585,8 +585,10 @@ pub async fn start_plugins_in(dir: &std::path::Path) {
 			continue;
 		};
 
-		// 已经在跑就跳过。
-		if INSTANCES.lock().await.contains_key(&uuid) {
+		// 已经在跑、或已登记清单由按需策略管理的，不在这里抢跑。
+		// PENDING 里的插件会在当前页用到它时被 ensure_plugin_started 拉起；
+		// 这里若一并 eager spawn，等于导入一次就把所有插件全常驻了。
+		if INSTANCES.lock().await.contains_key(&uuid) || PENDING.read().await.contains_key(&uuid) {
 			continue;
 		}
 
