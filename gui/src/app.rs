@@ -349,10 +349,10 @@ impl LeanDeckApp {
         self.add_page(device, name);
     }
 
-    /// 以当前页为模板新建一页，并入当前页组后切过去。
+    /// 新建一页**空白页**，并入当前页组后切过去。
     ///
-    /// 模板而不是空白：用户要的多半是「再来一页放别的应用」，从空白页
-    /// 开始要重新摆 32 个键。模板化后改几个键就行。
+    /// 模板为 None：新页只有和当前设备一样的键位格子，全部为空，
+    /// 不复制当前页的任何按键（之前复制当前页，新页总是带着旧内容）。
     fn add_page(&mut self, device: String, name: String) {
         let name = name.trim().to_owned();
         if name.is_empty() {
@@ -360,15 +360,18 @@ impl LeanDeckApp {
             return;
         }
 
-        let template = self.profile.as_ref().map(|p| p.id.clone());
-        let current = template.clone().unwrap_or_default();
+        let current = self
+            .profile
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_default();
         let rt = crate::rt().clone();
 
         if let Err(e) = rt.block_on(async {
             leandeck_core::events::frontend::profiles::create_profile(
                 device.clone(),
                 name.clone(),
-                template,
+                None,
             )
             .await
         }) {
@@ -407,6 +410,75 @@ impl LeanDeckApp {
         self.rename_buffer = name.clone();
         self.focus_rename = true;
         self.note(format!("已新建页 {name}"));
+    }
+
+    /// 删除一页（profile）。如果删的是当前页，自动切到同组相邻页/其它可用页。
+    ///
+    /// 至少保留一页：删光了设备就没有可渲染的 profile。
+    fn delete_page(&mut self, device: String, page: String) {
+        let remaining: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|p| *p != &page)
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            self.confirm_delete = None;
+            self.error("至少保留一页，不能删除最后一页");
+            return;
+        }
+
+        let deleting_current = self.profile.as_ref().map(|p| p.id.as_str()) == Some(page.as_str());
+        let mut fallback: Option<String> = None;
+        if deleting_current {
+            // 优先接替同组里的后一页，其次前一页，最后任意剩余页。
+            let group = self.page_group.clone();
+            if let Some(pos) = group.iter().position(|p| p == &page) {
+                if pos + 1 < group.len() && remaining.contains(&group[pos + 1]) {
+                    fallback = Some(group[pos + 1].clone());
+                } else if pos > 0 && remaining.contains(&group[pos - 1]) {
+                    fallback = Some(group[pos - 1].clone());
+                }
+            }
+            if fallback.is_none() {
+                fallback = remaining.first().cloned();
+            }
+        }
+
+        let rt = crate::rt().clone();
+        rt.block_on(async {
+            leandeck_core::events::frontend::profiles::delete_profile(device.clone(), page.clone()).await
+        });
+
+        if let Some(target) = fallback {
+            let rt2 = crate::rt().clone();
+            let switched = rt2.block_on(async {
+                leandeck_core::events::frontend::profiles::set_selected_profile(
+                    device.clone(),
+                    target.clone(),
+                )
+                .await
+            });
+            self.selected_slot = None;
+            self.editor = None;
+            self.renaming = false;
+            self.rename_buffer.clear();
+            if let Err(e) = switched {
+                self.error(format!("已删除 {page}，但切到 {target} 失败: {}", e.description));
+            } else {
+                // 让硬件立刻改画新选中的页。
+                let rt3 = crate::rt().clone();
+                rt3.block_on(async {
+                    let _ = leandeck_core::renderer::render_profile(&device).await;
+                });
+                self.note(format!("已删除页面 {page}，已切到 {target}"));
+            }
+        } else {
+            self.note(format!("已删除页面 {page}"));
+        }
+
+        self.confirm_delete = None;
+        self.reload_profiles();
     }
 
     fn drain_events(&mut self) {
@@ -597,6 +669,19 @@ impl LeanDeckApp {
                     {
                         self.creating_profile = !self.creating_profile;
                     }
+                    if ui
+                        .small_button("删")
+                        .on_hover_text("删除当前页")
+                        .clicked()
+                    {
+                        if let Some(current) = self.profile.as_ref().map(|p| p.id.clone()) {
+                            if self.profiles.len() <= 1 {
+                                self.error("至少保留一页，不能删除最后一页");
+                            } else {
+                                self.confirm_delete = Some(current);
+                            }
+                        }
+                    }
                 });
 
                 // 展开的改名行。回车或点保存提交，取消收起。
@@ -714,32 +799,9 @@ impl LeanDeckApp {
                         self.tab = Tab::Settings;
                     }
                     if let Some(current) = self.profile.as_ref().map(|p| p.id.clone()) {
-                        let confirming =
-                            self.confirm_delete.as_deref() == Some(current.as_str());
-                        let label = if confirming {
-                            "确认删除当前页"
-                        } else {
-                            "删除当前页…"
-                        };
-                        if ui.button(label).clicked() {
-                            if confirming {
-                                if let Some(device) = self.selected_device.clone() {
-                                    let rt = crate::rt().clone();
-                                    rt.block_on(async {
-                                        leandeck_core::events::frontend::profiles::delete_profile(
-                                            device,
-                                            current.clone(),
-                                        )
-                                        .await
-                                    });
-                                    self.confirm_delete = None;
-                                    self.reload_profiles();
-                                    self.note(format!("已删除 {current}"));
-                                }
-                                ui.close();
-                            } else {
-                                self.confirm_delete = Some(current.clone());
-                            }
+                        if ui.button("删除当前页…").clicked() {
+                            ui.close();
+                            self.confirm_delete = Some(current);
                         }
                     }
                     ui.separator();
@@ -931,6 +993,7 @@ impl LeanDeckApp {
             let mut goto: Option<String> = None;
             let mut want_new_page = false;
             let mut toggle_star = false;
+            let mut pending_delete: Option<String> = None;
 
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
@@ -963,16 +1026,22 @@ impl LeanDeckApp {
 
                     for (index, page) in self.page_group.clone().iter().enumerate() {
                         let selected = index == current_index;
-                        if ui
+                        let resp = ui
                             .add_sized(
                                 [button_w, 24.0],
                                 egui::Button::new(format!("{}", index + 1)).selected(selected),
                             )
-                            .on_hover_text(page)
-                            .clicked()
-                        {
+                            .on_hover_text(format!("{page}\n右键可删除此页"));
+                        if resp.clicked() {
                             goto = Some(page.clone());
                         }
+                        resp.context_menu(|ui| {
+                            ui.label(egui::RichText::new(page.as_str()).small().weak());
+                            if ui.button("删除此页…").clicked() {
+                                pending_delete = Some(page.clone());
+                                ui.close();
+                            }
+                        });
                     }
 
                     if ui
@@ -984,6 +1053,14 @@ impl LeanDeckApp {
                     }
                 });
             });
+
+            if let Some(page) = pending_delete {
+                if self.profiles.len() <= 1 {
+                    self.error("至少保留一页，不能删除最后一页");
+                } else {
+                    self.confirm_delete = Some(page);
+                }
+            }
 
             if toggle_star {
                 if let Some(id) = self.profile.as_ref().map(|p| p.id.clone()) {
@@ -1725,6 +1802,42 @@ impl eframe::App for LeanDeckApp {
                 Tab::Settings => self.settings_page(ui),
             }
         });
+
+        // 删除页面确认框。右键页号或菜单「删除当前页…」都走这里，避免误删。
+        if let Some(page) = self.confirm_delete.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("删除页面")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("确定删除页面「{page}」？"));
+                    ui.label(
+                        egui::RichText::new("页面上的按键配置和图片会一起删除，不可恢复。")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("删除").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                if let Some(device) = self.selected_device.clone() {
+                    self.delete_page(device, page);
+                } else {
+                    self.confirm_delete = None;
+                }
+            } else if cancel {
+                self.confirm_delete = None;
+            }
+        }
 
         // 设备页可见且窗口聚焦时，1 秒刷一次键面快照（内存克隆，无 I/O）。
         if self.tab == Tab::Deck && focused {
