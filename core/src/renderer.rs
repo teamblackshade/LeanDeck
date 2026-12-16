@@ -130,9 +130,9 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
     let profile = locks.profile_stores.get_profile_store(&device, &selected)?.value.clone();
     drop(locks);
 
-    // 按需启动：这个 profile 用到的插件进程现在才拉起。willAppear 会排在
-    // 插件注册之前进入队列，注册后自动补发。
-    crate::plugin::ensure_for_profile(&profile).await;
+    // 按需启动：这个 profile 用到的插件进程现在才拉起；同时安排闲置宽限回收
+    // 与相邻页预热。willAppear 会排在插件注册之前进入队列，注册后自动补发。
+    crate::plugin::sync_to_active_profiles().await;
 
     // 键
     let key_count = (device.rows as usize) * (device.columns as usize);

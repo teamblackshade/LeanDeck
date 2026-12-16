@@ -59,6 +59,33 @@ static PENDING: LazyLock<RwLock<HashMap<String, path::PathBuf>>> = LazyLock::new
 /// 已发出 spawn 请求的插件，防止并发重复拉起。
 static STARTING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
+/// GUI 是否在前台可见/聚焦。只有用户正在操作时才预热相邻页的插件；
+/// 窗口收进托盘后不预热，并且闲置宽限期缩到 2 秒，保证后台占用尽快降下来。
+static UI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_ui_active(active: bool) {
+	UI_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 切走后插件保留多久再停。
+///
+/// 以前一切页立刻 kill：翻到 Companion 页每次都要重新启动 node、重新握手，
+/// 会卡几秒。现在给一个宽限期——来回翻页时插件还热着，直接可用；
+/// 停在同一页超过宽限期才回收内存。GUI 不在前台（收进托盘）时缩短到 2 秒。
+const PLUGIN_IDLE_GRACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(120);
+const PLUGIN_IDLE_GRACE_HIDDEN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 切页后延迟多久预热相邻页会用到的插件。
+const PREWARM_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// 对账代数：每次切页 +1。旧的回收任务发现代数变了就直接退出。
+static RECONCILE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 哪些插件的入口是 Node 脚本（冷启动要几百毫秒到几秒，值得预热）。
+/// Rust 原生插件启动很快，不预热，省得白占内存。
+static NODE_PLUGINS: LazyLock<RwLock<std::collections::HashSet<String>>> =
+	LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
+
 /// 全局 spawn 请求发送端。`initialise_plugins()` 初始化，之后各处共用。
 static SPAWNER: std::sync::OnceLock<mpsc::Sender<SpawnRequest>> = std::sync::OnceLock::new();
 
@@ -207,6 +234,15 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 	// 按需启动：只登记，不 spawn。记下目录，真正用到时再走完整的
 	// initialise_plugin(..., eager = true)。
 	if !eager {
+		let lower = manifest
+			.code_path
+			.as_deref()
+			.or(manifest.code_path_windows.as_deref())
+			.unwrap_or_default()
+			.to_lowercase();
+		if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+			NODE_PLUGINS.write().await.insert(plugin_uuid.clone());
+		}
 		PENDING.write().await.insert(plugin_uuid.clone(), path.clone());
 		return Ok(());
 	}
@@ -292,9 +328,14 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 		spawner_tx
 			.send(Box::new(move || {
 				let mut command = Command::new(command);
+				// V8 字节码缓存：Companion 的 plugin.js 有 200 KB+，每次冷启动都要
+				// 重新解析编译。开持久化编译缓存后，二次启动直接加载字节码。
+				let compile_cache = crate::shared::log_dir().join("node-compile-cache");
+				let _ = fs::create_dir_all(&compile_cache);
 				command
 					.current_dir(path)
 					.args(extra_args)
+					.env("NODE_COMPILE_CACHE", &compile_cache)
 					// 小插件不需要 Node 默认的大堆：压低老生代/新生代上限，少提交几 MB 私有内存。
 					.arg("--max-old-space-size=96")
 					.arg("--max-semi-space-size=2")
@@ -668,9 +709,10 @@ pub async fn ensure_plugin_started(uuid: &str) -> bool {
 		starting.insert(uuid.to_owned());
 	}
 
+	let started = std::time::Instant::now();
 	match initialise_plugin(path, tx, true).await {
 		Ok(()) => {
-			log::info!("按需启动插件: {uuid}");
+			log::info!("按需启动插件: {uuid} ({} ms)", started.elapsed().as_millis());
 			true
 		}
 		Err(error) => {
@@ -692,7 +734,8 @@ pub async fn ensure_for_profile(profile: &crate::shared::Profile) {
 /// 缺的启动，不再被任何当前页引用的停掉。
 ///
 /// 切页后调用。插件进程只在被用到时存在，闲置页面的插件不占内存。
-pub async fn sync_to_active_profiles() {
+/// 收集当前所有设备选中页用到的插件 uuid。
+async fn active_plugin_set() -> std::collections::HashSet<String> {
 	let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
 	let mut active = std::collections::HashSet::new();
 	for device in device_ids {
@@ -714,11 +757,11 @@ pub async fn sync_to_active_profiles() {
 			active.extend(profile_plugins(&profile));
 		}
 	}
+	active
+}
 
-	for uuid in &active {
-		let _ = ensure_plugin_started(uuid).await;
-	}
-
+/// 停掉不在 `active` 里的插件进程。
+async fn stop_inactive_plugins(active: &std::collections::HashSet<String>) {
 	let running: Vec<String> = INSTANCES.lock().await.keys().cloned().collect();
 	for uuid in running {
 		if !active.contains(&uuid) {
@@ -727,6 +770,91 @@ pub async fn sync_to_active_profiles() {
 				Err(error) => warn!("停用闲置插件失败 {uuid}: {error}"),
 			}
 		}
+	}
+}
+
+/// 当前页在页组里的前/后相邻页会用到的插件 uuid。
+async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
+	let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
+	let mut out = std::collections::HashSet::new();
+	for device in device_ids {
+		let Some(dev) = crate::shared::DEVICES.get(&device).map(|d| d.clone()) else {
+			continue;
+		};
+		let mut locks = crate::store::profiles::acquire_locks_mut().await;
+		let Ok(selected) = locks.device_stores.get_selected_profile(&device) else {
+			continue;
+		};
+		let Ok(group) = locks.device_stores.page_group(&device, &selected) else {
+			continue;
+		};
+		let Some(pos) = group.iter().position(|p| p == &selected) else {
+			continue;
+		};
+		let mut neighbors = Vec::new();
+		if pos > 0 {
+			neighbors.push(group[pos - 1].clone());
+		}
+		if pos + 1 < group.len() {
+			neighbors.push(group[pos + 1].clone());
+		}
+		for name in neighbors {
+			if let Ok(store) = locks.profile_stores.get_profile_store(&dev, &name) {
+				out.extend(profile_plugins(&store.value));
+			}
+		}
+	}
+	out
+}
+
+/// 让运行中的插件集合与「所有设备当前选中页用到的插件」对齐。
+///
+/// 1. 当前页缺的插件立刻拉起；
+/// 2. 不再被引用的插件不立刻杀，留宽限期（快速来回翻页时还热着）；
+/// 3. 前台停留片刻后，预热相邻页会用到的插件，顺着一页页翻时下一面已就绪。
+pub async fn sync_to_active_profiles() {
+	let epoch = RECONCILE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+	let active = active_plugin_set().await;
+	for uuid in &active {
+		let _ = ensure_plugin_started(uuid).await;
+	}
+
+	tokio::spawn(async move {
+		let started = std::time::Instant::now();
+		loop {
+			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+			if RECONCILE_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+				return;
+			}
+			let limit = if UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+				PLUGIN_IDLE_GRACE_ACTIVE
+			} else {
+				PLUGIN_IDLE_GRACE_HIDDEN
+			};
+			if started.elapsed() >= limit {
+				break;
+			}
+		}
+		let active = active_plugin_set().await;
+		stop_inactive_plugins(&active).await;
+	});
+
+	if UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+		tokio::spawn(async move {
+			tokio::time::sleep(PREWARM_DELAY).await;
+			if RECONCILE_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
+				|| !UI_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+			{
+				return;
+			}
+			let node_plugins = NODE_PLUGINS.read().await.clone();
+			for uuid in neighbor_plugin_set().await {
+				// 只预热 Node 插件：重进程冷启动慢；Rust 插件随用随起足够快。
+				if node_plugins.contains(&uuid) {
+					let _ = ensure_plugin_started(&uuid).await;
+				}
+			}
+		});
 	}
 }
 
