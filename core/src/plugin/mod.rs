@@ -72,7 +72,7 @@ pub fn set_ui_active(active: bool) {
 /// 以前一切页立刻 kill：翻到 Companion 页每次都要重新启动 node、重新握手，
 /// 会卡几秒。现在给一个宽限期——来回翻页时插件还热着，直接可用；
 /// 停在同一页超过宽限期才回收内存。GUI 不在前台（收进托盘）时缩短到 2 秒。
-const PLUGIN_IDLE_GRACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(120);
+const PLUGIN_IDLE_GRACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const PLUGIN_IDLE_GRACE_HIDDEN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 切页后延迟多久预热相邻页会用到的插件。
@@ -773,7 +773,11 @@ async fn stop_inactive_plugins(active: &std::collections::HashSet<String>) {
 	}
 }
 
-/// 当前页在页组里的前/后相邻页会用到的插件 uuid。
+/// 当前 profile 所在页组里「其它页」会用到的插件 uuid。
+///
+/// 一开始只取前后相邻页，但页切换器允许从第 1 页直接点第 3 页，那样仍然
+/// 冷启动。页组通常就几页，直接覆盖全部兄弟页：窗口开着时把组内会用到的
+/// Node 插件都预热好；窗口收进托盘后闲置插件很快被回收。
 async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
 	let device_ids: Vec<String> = crate::shared::DEVICES.iter().map(|d| d.id.clone()).collect();
 	let mut out = std::collections::HashSet::new();
@@ -788,17 +792,10 @@ async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
 		let Ok(group) = locks.device_stores.page_group(&device, &selected) else {
 			continue;
 		};
-		let Some(pos) = group.iter().position(|p| p == &selected) else {
-			continue;
-		};
-		let mut neighbors = Vec::new();
-		if pos > 0 {
-			neighbors.push(group[pos - 1].clone());
-		}
-		if pos + 1 < group.len() {
-			neighbors.push(group[pos + 1].clone());
-		}
-		for name in neighbors {
+		for name in group {
+			if name == selected {
+				continue;
+			}
 			if let Ok(store) = locks.profile_stores.get_profile_store(&dev, &name) {
 				out.extend(profile_plugins(&store.value));
 			}
@@ -811,7 +808,8 @@ async fn neighbor_plugin_set() -> std::collections::HashSet<String> {
 ///
 /// 1. 当前页缺的插件立刻拉起；
 /// 2. 不再被引用的插件不立刻杀，留宽限期（快速来回翻页时还热着）；
-/// 3. 前台停留片刻后，预热相邻页会用到的插件，顺着一页页翻时下一面已就绪。
+/// 3. 前台停留片刻后，预热同页组其它页会用到的 Node 插件，
+///    从任意页点进 Companion 页都已就绪。
 pub async fn sync_to_active_profiles() {
 	let epoch = RECONCILE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 	let active = active_plugin_set().await;
