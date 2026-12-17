@@ -41,7 +41,7 @@ The code did not decode a file path.
 ### No key renderer
 
 The previous webview frontend made each key image in a Svelte `DeviceView`.
-A canvas puts the background color, the scaled image, the title text, and the OK or error icon together.
+A canvas combines the background color, the scaled image, the title text, and the OK or error icon.
 `canvas.toDataURL("image/jpeg")` converts the result to a data URI.
 The frontend sends this URI to the backend, and the backend writes it to the device.
 The device shows the final image, not the source image file.
@@ -76,7 +76,7 @@ These changes show that an active sender must keep the device images up to date.
 | 3. No device output path | Missing path | The device stayed dark. |
 
 The three defects occurred together.
-A correction to one defect only did not make the device operate correctly.
+A correction to only one defect did not make the device operate correctly.
 
 ## Correction
 

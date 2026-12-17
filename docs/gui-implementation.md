@@ -77,7 +77,7 @@ Status: Complete.
 - Left click shows the window and gives it focus. Right click opens a menu with Open LeanDeck and Exit.
 - The icon comes from `gui/assets/icon.ico` and falls back to the system icon if it is not available.
 - When LeanDeck makes the window not visible, eframe does not receive `WM_PAINT`. The tray code sends `WM_PAINT` to make eframe paint one frame and process the command.
-- The tray Exit command sets an exit request. The UI loop marks `quitting`, sends `ViewportCommand::Close`, and adds one more frame. Shutdown then uses `deactivate_plugins`.
+- The tray Exit command sets an exit request. The GUI loop marks `quitting`, sends `ViewportCommand::Close`, and adds one more frame. Shutdown then uses `deactivate_plugins`.
 - If LeanDeck cannot install the tray icon, LeanDeck does not stop the window close.
 - On exit, `on_exit` removes the tray icon before eframe destroys the window.
 
@@ -99,7 +99,7 @@ Status: Complete in commit `ae005c2`.
 Status: Complete.
 
 - Core tests: 44 passed.
-- GUI tests: 10 passed and 1 ignored. The ignored test changes the real Startup folder.
+- Graphical user interface tests: 10 passed and 1 ignored. The ignored test changes the real Startup folder.
 - Release build: no warnings.
 - Manual checks showed correct operation of the page controls, blank-page creation, and page removal.
 - Manual checks showed correct operation of the raw JSON editor, the autostart shortcut, and window show from the tray.

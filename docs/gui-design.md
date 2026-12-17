@@ -29,7 +29,7 @@ It is still a native egui interface with no webview.
 - The **top bar** is the strip at the top with the logo, selectors, search field, and menu.
 - The **right panel** is the panel on the right with Keys and Plugins tabs.
 - The **tray** is the Windows notification area for the LeanDeck icon.
-- **JSON** means JavaScript Object Notation.
+- JavaScript Object Notation (JSON) is the text format for action settings.
 
 ## Goals
 
@@ -186,7 +186,7 @@ The menu uses `SetForegroundWindow` before `TrackPopupMenu`.
 
 The window procedure sends `WM_PAINT` after a tray message.
 When LeanDeck makes the window not visible, eframe does not receive `WM_PAINT`.
-This message makes the UI loop paint one frame and process the tray command.
+This message makes the GUI loop paint one frame and process the tray command.
 
 When you close the window and the tray is available, LeanDeck cancels the close and makes the window not visible.
 It also releases texture and render caches.
