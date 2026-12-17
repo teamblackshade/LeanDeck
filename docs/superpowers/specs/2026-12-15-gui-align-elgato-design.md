@@ -1,138 +1,215 @@
-# LeanDeck GUI 对齐 Elgato 上位机
+# LeanDeck GUI design for the Elgato Stream Deck layout
 
-日期：2026-12-15
-状态：待批准
+Date: 2026-12-15
+Revised: 2026-12-18
+Status: Implemented
 
-## 为什么做这个
+## Purpose
 
-用户把 Elgato 官方配置整体迁移到了 LeanDeck，硬件上已经能跑（三页、165 键、
-插件键都正常）。但 GUI 是这整套东西**唯一的调试入口**——没有它，改一个键
-的 settings 就得手改 JSON，翻页出不来只能重启。
+This document gives the final design of the LeanDeck graphical user interface (GUI).
+It replaces the initial draft and agrees with the code in the repository.
+LeanDeck imported the Elgato configuration.
+The hardware operated, but the GUI was the primary place to examine and change the configuration.
+The initial GUI had five problems:
 
-所以 GUI 的目标不是「好看」，是**让人能靠它调完所有东西**。当前差距：
+- The page switcher was above the key grid, not below it.
+- The GUI had no controls to add or remove pages.
+- The action editor had no raw JSON field when a schema was available.
+- The autostart checkbox did not change the Windows startup state.
+- When the window closed, LeanDeck stopped and its plugins stopped.
 
-1. 页切换器在键格上方，和官方（键格下方居中）不一致，而且挤占了标题行。
-2. 没法新建页面。`Companion XL 2` 没有翻页键，进去只能靠 GUI 出来，但 GUI
-   又不能加页——死路。
-3. 动作设置表单旁边没有一个能直接看/改原始 JSON 的地方。schema 覆盖不到的
-   字段（比如 hotkey 的 `NativeCode`）只能手改文件。
-4. 开机自启开关是假的：`Settings.autolaunch` 字段存在、UI 也有复选框，
-   但**没有任何代码读它**，从来没写过注册表。
-5. 关闭窗口直接退出进程，Stream Deck 变砖（插件子进程全被带走）。
+The final GUI corrects these problems.
+It is still a native egui interface with no webview.
 
-## 目标
+## Terms
 
-- 页切换器移到键格下方，样式对齐官方 `1 2 3 +`（不含官方的收藏星）。
-- 能新建页面，并自动并入当前页组。
-- 每个键的编辑面板里，原始 JSON 放在表单下方，可折叠。
-- 开机自启开关真的生效（写 `HKCU\...\Run`）。
-- 关窗口 = 收进系统托盘，进程继续跑；托盘菜单能恢复窗口和真正退出。
+- A **page** is one key layout for a device. In code, a page is a profile.
+- The **key grid** is the rectangle of keys in the middle of the device view.
+- The **page switcher** is the row of page controls below the key grid.
+- The **top bar** is the strip at the top with the logo, selectors, search field, and menu.
+- The **right panel** is the panel on the right with Keys and Plugins tabs.
+- The **tray** is the Windows notification area for the LeanDeck icon.
+- **JSON** means JavaScript Object Notation.
 
-## 非目标
+## Goals
 
-- 不重做左侧栏。用户明确要求保留设备列表和 Profile 列表。
-- 不实现官方右侧那个「动作库常驻面板」。动作库仍是独立标签页。
-- 不做主题/换肤。
-- 不动核心渲染逻辑（键面外观已经定稿）。
+- Put the page switcher below the key grid, in the middle.
+- Show the same key images in the GUI and on the device.
+- Add controls to select, add, rename, mark, and remove pages.
+- Add a form and a raw JSON editor for action settings.
+- Operate the Windows autostart shortcut from the settings page.
+- Keep LeanDeck in the tray when the window closes.
+- Add no new crate and no webview.
+- Keep the tray in the LeanDeck process and add no helper process.
 
-## 约束
+## Non-goals
 
-- 零新增 crate：托盘用 `windows-sys` 手写 `Shell_NotifyIconW`，
-  `windows-sys` 已是依赖。
-- GUI 是 egui，没有 webview，没有现成的托盘框架。
-- eframe 的 `Frame::window_handle()` 能拿到 HWND，托盘挂在这个 HWND 上。
-- 不能引入后台常驻进程——托盘是主进程的一部分，符合约束。
+- Do not add themes or skins.
+- Do not add a webview or an embedded browser.
+- Do not add a left sidebar for device or page selection.
+- Do not add a helper process.
+- Do not add the tray icon again after Windows Explorer starts again.
 
-## 做法
+## Layout
 
-### 1. 页切换器下移
+### Top bar
 
-`devices_page` 里把页切换器整块从键格上方移到下方，居中排布。
+The top bar holds the LeanDeck logo, the device selector, and the page selector.
+The page row also has controls to rename the page, make a profile, and remove the selected page.
+The right side has an action search field, a settings control, and a menu.
+The menu contains Refresh devices and pages, Settings, Remove current page, and Exit LeanDeck.
+LeanDeck has no left sidebar.
+The selectors in the top bar replace it.
 
-样式对齐官方：
-- 中间页号按钮，当前页高亮。
-- 末尾一个 `+` 按钮，新建页。
-- 去掉 `◀ ▶` 和 `1/3` 计数：官方没有，页号本身就说明了位置。
-- 不做官方那个 `★` 收藏按钮。官方它是「收藏页」，我们没有这个数据；
-  做一个点了没反应的按钮只会让人以为坏了。
+### Right panel
 
-### 2. 新建页面
+The right panel has two tabs: Keys and Plugins.
+The Keys tab shows the action library above the editor for the selected key.
+The Plugins tab shows plugin management.
+You can change the width of the right panel.
 
-点 `+` 弹一个小输入框（页名），确认后：
+### Key grid
 
-1. 调 `create_profile(device, name, Some(当前页))` —— 以当前页为模板，
-   这样新页不是空白，用户改起来快。
-2. 调 `get_page_group` 拿到当前页组，把新页 append 进去，再
-   `set_page_groups` 写回。
-3. 切到新页。
+The device view shows the key grid in the middle.
+Each cell has the same key image as the device.
+Empty cells show their position number.
+When you select a key, LeanDeck opens its action editor in the right panel.
 
-页名冲突时 `create_profile` 会返回错误，直接显示在状态栏。
+### Page switcher
 
-**为什么要以当前页为模板**：用户要的多半是「再来一页放别的应用」，
-从空白页开始要重新摆 32 个键。模板化后改几个键就行。
+The page switcher is a row below the key grid, aligned to the middle.
+It contains a star toggle, a button with the page number for each page in the page group, and a `+` button.
+The selected page has a different style from the other pages.
+A hover tooltip shows the page name and a hint about page removal.
+A right-click on a page number opens a short menu with a remove command.
 
-### 3. 原始 JSON 下移到编辑面板底部
+The star toggle adds or removes a favorite mark on the selected page.
+The favorite list applies only to this LeanDeck session.
+LeanDeck discards the list when the session ends.
 
-`ActionEditor::ui` 目前只有「没 schema 才显示 JSON」的分支。改成：
+The row stays visible on a single-page device. Thus, `+` is always available.
+LeanDeck does not show previous or next arrow buttons and does not show a `1/3` counter.
+Until you select a key, a short hint below the switcher tells you to select a key.
 
-- 有 schema：表单在上，下面一个默认折叠的 `原始 JSON` 折叠区。
-- 没 schema：JSON 直接展开（保持现在的行为，因为没有别的东西可看）。
+## Page management
 
-折叠区的编辑要能写回：用户改 JSON 后点「应用」，
-`set_instance_settings` 走同一条路径。
+### New page
 
-**关键细节**：JSON 文本框编辑的是**字符串**，解析失败时不能覆盖
-`instance.settings`，否则用户打字打到一半（比如少个右括号）就把设置清了。
-解析失败时在框下显示红字提示，并保持 `dirty`。
+When you select `+`, LeanDeck makes a blank page.
+It does not add keys from the selected page and does not show a name dialog.
+The automatic name uses the first page name in the page group of the selected page and the lowest free number from 2.
+If the selected page has no page group, LeanDeck uses the selected page name as the base.
+LeanDeck skips page names that are in use.
 
-### 4. 开机自启
+`create_profile(device, name, None)` makes the page with an empty key layout for the device.
+LeanDeck adds the new page to the selected page group.
+If the selected page has no group, LeanDeck makes a group from the selected page and the new page.
+LeanDeck selects the new page and opens the rename field in the top bar.
+The field contains the automatic name and has focus. You can type a new name immediately.
 
-新增 `gui/src/autostart.rs`：
+### Page selection and rename
 
-- `set_enabled(bool)`：写/删
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `LeanDeck` 值，
-  内容是当前 exe 的绝对路径（带引号，防路径含空格）。
-- `is_enabled()`：读注册表判断。
+When you select a page number or a page in the top-bar selector, LeanDeck uses `set_selected_profile`.
+LeanDeck removes the previous page images, sends `willAppear` for the new page, synchronizes plugin state, and paints the device again.
+The rename control opens a field in the top bar.
+LeanDeck writes the new name with `rename_profile`.
 
-`settings_page` 的复选框改成调这两个函数。**以注册表为准**，不以
-`Settings.autolaunch` 为准——后者只是记录，注册表才是事实。
+### Page removal
 
-设置页加载时用 `is_enabled()` 初始化复选框状态，避免 UI 显示和实际不符。
+Three controls start page removal:
 
-### 5. 系统托盘
+- The remove control in the top bar.
+- The remove command in a page-number context menu.
+- The remove command in the menu.
 
-新增 `gui/src/tray.rs`：
+If more than one page is available, each control opens the same confirmation dialog in the middle of the window.
+The dialog shows the page name and tells you that LeanDeck removes key settings and images without recovery.
+LeanDeck does not remove the last page.
+It shows an error if only one page is left.
 
-- `Shell_NotifyIconW` 注册托盘图标（复用 exe 自带图标）。
-- 托盘消息通过 `TrackPopupMenu` 弹菜单：
-  - `打开 LeanDeck` → 显示并聚焦窗口
-  - `退出` → 真正退出
-- 关闭窗口时 `ViewportCommand::CancelClose` + 隐藏窗口，不退出。
+When you select Remove in the dialog, LeanDeck uses `delete_profile` and removes the page from the profile data and all page groups.
+If LeanDeck removes the selected page, it selects the next page in the group.
+If there is no next page, it selects the previous page.
+If there is no previous page, it selects the first remaining page.
+LeanDeck then paints the new page on the device.
+Select Cancel to close the dialog without changes.
 
-**陷阱**：`Shell_NotifyIconW` 需要一个消息循环来接收托盘点击。eframe 的
-winit 事件循环不能直接挂我们的窗口过程。做法是：在 HWND 上
-`SetWindowLongPtrW(GWLP_WNDPROC)` 替换窗口过程，转发给原过程，只在收到
-`WM_APP+1`（我们自定义的托盘回调消息）时处理。
+## Action editor
 
-**退出路径**：托盘「退出」必须走正常退出流程（`deactivate_plugins`），
-否则插件子进程会残留，下次启动抢占 UUID。所以置一个
-`SHOULD_EXIT` 原子标志，由主循环检测后调 `ViewportCommand::Close`，
-而不是直接 `process::exit`。
+The editor keeps the raw JSON text in `json_text` and the parse error in `json_error`.
+The two editor forms use `sync_settings_from_json_text` as the only write path.
+Correct JSON updates `instance.settings` and sets `dirty`.
+When the JSON text has a syntax error, LeanDeck shows a red error and disables Apply.
+It keeps the last correct `instance.settings`.
 
-## 风险
+With a schema, the form is above a collapsed section with the title Raw JSON.
+LeanDeck shows this section closed by default.
+The section has a short note and a text area of 12 rows.
+Without a schema, the raw JSON editor is visible directly and has 16 rows.
 
-- **替换窗口过程**是侵入性操作。winit 自己也在处理消息，替换错了会导致
-  窗口失去响应、拖动/缩放失效。必须先转发所有未处理消息给原过程。
-- 托盘图标在 explorer 重启后会消失，需要处理 `TaskbarCreated` 消息重注册。
-  这一版先不做，记在注释里。
-- `CancelClose` 之后窗口隐藏，如果托盘注册失败用户就再也打不开窗口了。
-  兜底：托盘注册失败时**不拦截关闭**，让程序正常退出。
+When you change the form, LeanDeck writes the JSON text again.
+It does this only when there is no parse error.
+The two views then agree.
 
-## 验收
+Apply uses `set_instance_settings`, writes the profile, and sends `didReceiveSettings` to the plugin.
+Discard sets the settings, JSON text, and error state back to their initial values.
+Editor tests examine correct and incorrect JSON.
+They also make sure that incorrect JSON does not change the settings.
 
-- 页切换器在键格下方居中，点页号能切页。
-- 点 `+` 能新建页，新页出现在页组里，且内容复制自当前页。
-- 每个键的编辑面板底部有「原始 JSON」，改完点应用能生效。
-- 自启开关打开后，注册表出现 `LeanDeck` 项；关掉后消失。
-- 点窗口 X 后进程仍在，托盘图标可恢复窗口，菜单「退出」能干净退出
-  （`leandeck` 和 `plugin` 进程都不残留）。
+## Autostart
+
+LeanDeck uses a shortcut in the Startup folder for your Windows account: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LeanDeck.lnk`.
+The shortcut points to the LeanDeck program file and sets its working directory to the directory of `leandeck.exe`.
+
+`autostart::is_enabled()` returns true when the shortcut file is present.
+The settings checkbox reads this value, not `Settings.autolaunch`.
+When you change the checkbox, `autostart::set_enabled` makes or removes the shortcut.
+Each operation also removes the legacy `LeanDeck` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+This cleanup prevents two autostart entries after an update.
+
+On Windows, LeanDeck makes the shortcut through a hidden PowerShell command that uses `WScript.Shell`.
+LeanDeck uses `CREATE_NO_WINDOW` and a hidden window style. No console window receives focus.
+LeanDeck offers this feature only on Windows.
+
+## Tray and window close
+
+`gui/src/tray.rs` uses the `windows-sys` crate and does not add a new dependency.
+`install` adds an icon through `Shell_NotifyIconW` with callback message `WM_APP + 1`.
+It replaces the window procedure with `SetWindowLongPtrW` and keeps the original procedure.
+The replacement procedure handles tray messages and sends all other messages to the original procedure.
+
+The icon is the LeanDeck logo from `gui/assets/icon.ico`.
+If the icon is not available, the tray uses the Windows default icon.
+A left click on the tray icon shows the window and gives it focus.
+A right click opens a menu with Open LeanDeck and Exit.
+The menu uses `SetForegroundWindow` before `TrackPopupMenu`.
+
+The window procedure sends `WM_PAINT` after a tray message.
+When LeanDeck makes the window not visible, eframe does not receive `WM_PAINT`.
+This message makes the UI loop paint one frame and process the tray command.
+
+When you close the window and the tray is available, LeanDeck cancels the close and makes the window not visible.
+It also releases texture and render caches.
+After a short delay, it trims the working set of the LeanDeck process and plugin processes.
+If LeanDeck cannot install the tray icon, LeanDeck does not cancel the close. You can then close LeanDeck without a problem.
+
+When you select Exit in the tray, LeanDeck marks an exit request.
+The UI loop sets the `quitting` flag, sends `ViewportCommand::Close`, and adds one more frame.
+The close then uses the usual shutdown path, which uses `deactivate_plugins`.
+The tray does not use `process::exit`.
+On exit, `on_exit` removes the tray icon before eframe destroys the window.
+
+Known limitation: When Windows Explorer starts again, the tray icon can disappear.
+LeanDeck does not add the icon again after the `TaskbarCreated` message.
+
+## Acceptance criteria
+
+- The page switcher stays below the key grid, in the middle.
+- A page number selects its page, and the selected page has a different style.
+- `+` makes a blank page, adds it to the page group, selects it, and opens the rename field.
+- The top bar, page context menu, and menu open the same removal dialog.
+- LeanDeck does not remove the last page, and page removal selects an available page.
+- When the JSON text has a syntax error, LeanDeck shows an error, keeps the last correct settings, and disables Apply.
+- The autostart checkbox agrees with the Startup folder shortcut state.
+- When you close the window, LeanDeck stays in the tray. The tray can show the window again, and its Exit command stops LeanDeck and its plugins.
+- If LeanDeck cannot install the tray icon, LeanDeck does not cancel the window close.

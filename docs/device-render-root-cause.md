@@ -1,137 +1,105 @@
-# 设备不出图：根因分析
+# Device display problem: root cause and correction
 
-## 症状
+Date: 2026-12-14
+Revised: 2026-12-18
+Status: Corrected
 
-LeanDeck 能识别 Stream Deck XL（`VID_0FD9&PID_008F`，序列号 `A00NA44333P0PM`），
-独占 HID 句柄，profile 数据完整（157 键、68 张图），但**设备屏幕上什么都不显示**。
+## Summary
 
-## 证据链
+LeanDeck found the Stream Deck XL and held its HID handle.
+The Default Profile file had data in 22 keys, and 68 images were available.
+The device display stayed dark.
+Three defects caused this problem:
 
-### 1. 设备是好的，被正确打开
+- `device::update_image` accepted only data URIs. It did not accept the file paths from imported profiles.
+- LeanDeck had no key-image renderer after the frontend changed from Svelte to egui.
+- LeanDeck had no code path that sent the selected profile to the device.
 
-```
-Status       : OK
-Class        : HIDClass
-InstanceId   : USB\VID_0FD9&PID_008F\A00NA44333P0PM
-```
+## Evidence
 
-只有 `leandeck.exe` 持有句柄，没有 Elgato 进程抢。
+### Device access
 
-### 2. profile 数据完整
+The device status was OK.
+The device class was HIDClass, and the instance ID was `USB\VID_0FD9&PID_008F\A00NA44333P0PM`.
+Only `leandeck.exe` held the HID handle.
 
-`%APPDATA%\opendeck\profiles\sd-A00NA44333P0PM\Default Profile.json`
-里 22 个键有内容，`%APPDATA%\opendeck\images\...` 里 68 张图都在。
+### Profile data
 
-### 3. 但 `states[].image` 是空的
+The Default Profile file had data in 22 keys.
+The image directory had all 68 images.
 
-```json
-{ "image": "images/sd-A00NA44333P0PM/Default Profile/HR0M90....png" }
-```
+The first import wrote relative image paths.
+The path rewrite did not find those paths. It removed the value of the `image` field.
 
-早期迁移写的是相对路径，`rewrite_image_paths` 没匹配上（实际写成了
-`images/...` 而非绝对路径），于是 `image` 被清空。
+### Image input in the backend
 
-### 4. 即使修好路径，设备仍然不会出图
+`core/src/device.rs::update_image` used the data URI format for each `image` value.
+The code used `image.split_once(',').unwrap().1` and decoded the second part as base64.
+A file path does not have this data URI structure.
+The code did not decode a file path.
 
-这是**真正的根因**，与路径无关。
+### No key renderer
 
-`core/src/device.rs::update_image` 假定传入的 `image` 一定是
-`data:image/png;base64,...`：
+Upstream OpenDeck makes each key image in the Svelte `DeviceView`.
+A canvas puts the background color, the scaled image, the title text, and the OK or error icon together.
+`canvas.toDataURL("image/jpeg")` converts the result to a data URI.
+The frontend sends this URI to the backend, and the backend writes it to the device.
+The device shows the final image, not the source image file.
 
-```rust
-let data = image.split_once(',').unwrap().1;   // 传文件路径会 panic
-let bytes = base64::...::decode(data)?;
-```
+Upstream issue 518 identifies the frontend as the source of the device image.
+After the frontend changed to egui, LeanDeck painted only its own window.
+It did not send key images to the device.
+`rerender_images` sent an event for the removed Tauri frontend, but no code received the event.
 
-也就是说 **core 只会写 base64 图，不会读文件**。迁移出来的文件路径根本走不到。
+### No device output path
 
-### 5. 更根本：没有任何代码在「渲染并推送」
+No function in LeanDeck used the selected profile to write keys to the device.
+The three defects occurred together.
+Each correction was necessary.
 
-上游 OpenDeck 的架构是：
+### Related upstream changes
 
-```
-Svelte DeviceView
-  └─ renderImage()          ← canvas 合成：背景色 + 图片(缩放) + 标题文字 + ok/alert 图标
-       └─ canvas.toDataURL("image/jpeg")
-            └─ invoke("update_image", { context, image })   ← 推给后端
-                 └─ device.set_button_image()
-```
+Three upstream changes occurred in the same image path.
 
-**设备上显示的是 UI 合成后的图，不是原始图片。**
+- Change 540 sends `willAppear` to active action instances after a plugin install.
+- Change 541 keeps plugin images when an action instance is new or moves.
+- Issue 518 shows dark devices after fast profile switches.
 
-证据（上游 issue #518 原文）：
+These changes show that an active sender must keep the device images up to date.
 
-> the device image is rendered from the UI
+## Root causes
 
-我把 Svelte 换成 egui 后，egui 只在自己的窗口里画，**从不把图推给设备**。
-`rerender_images` 在 core 里只剩一行 `emit`，那是给已经不存在的 Tauri 前端用的。
+| Defect | Location | Effect |
+|---|---|---|
+| 1. Data URI only | `core/src/device.rs` | Image files from imports did not load. |
+| 2. No key renderer | Missing component | Keys had no background, image, or text. |
+| 3. No device output path | Missing path | The device stayed dark. |
 
-### 6. 上游最近三个提交都在修这条链路
+The three defects occurred together.
+A correction to one defect only did not make the device operate correctly.
 
-- **#540**（2026-12-13 合并）`send willAppear to existing action instances after installing a plugin`
-  —— 插件重启后不重发 `willAppear`，键就冻在旧图上。
-- **#541** `keep images set by plugins while an instance is created or moved`
-  —— `setImage` 和命令返回值竞争，导致插件设的图被默认图覆盖。
-- **#518** `Rapid profile switching can leave the device blank`
-  —— 快速切 profile 时 `update_image` 因 profile 不匹配丢弃所有图。
+## Correction
 
-三者共同说明：**出图完全依赖「有人主动推图」这个动作**，而 LeanDeck 的 egui 层没有。
+LeanDeck corrects all three defects in `leandeck-core`.
+The correction does not use the graphical user interface (GUI).
 
-## 根因
+- **Image input.** `core/src/image_source.rs::resolve_image_bytes` converts a data URI or a file path to bytes. Unit tests include data URIs, file paths, a missing file, and a Windows path with a comma. `device::update_image` uses this function for each image.
+- **Key image.** `core/src/render.rs` paints the background, the scaled image, and the text with `ab_glyph`. It uses `FontArc::try_from_slice` on a memory-mapped font. Thus, it does not read the full font into private memory. `core/src/key_render.rs` makes a 144-pixel square JPEG data URI. It keeps one canvas for each key position and replaces the canvas when the key data changes.
+- **Device output.** `core/src/renderer.rs` contains `render_key`, `push_key`, `render_profile`, and `initial_render`. `render_profile` writes the built-in keys and makes empty keys black. It skips keys that a plugin controls. For those keys, it sends `willDisappear` and then `willAppear`. The plugin then sends a new image. `push_key` discards images from a page that is no longer selected.
+- **Use in LeanDeck.** LeanDeck uses the renderer for device registration, page selection, plugin image or title changes, clock updates, and wake from sleep. The GUI also uses the same key renderer. The preview and hardware show the same image.
 
-三个缺陷叠加，缺一不可：
+### Lock correction
 
-| # | 缺陷 | 位置 | 影响 |
-|---|---|---|---|
-| 1 | `image` 只支持 data URI，不认文件路径 | `core/src/device.rs` | 迁移的图读不到 |
-| 2 | 没有渲染器（背景/文字/缩放合成） | 缺失 | 即使读到图也没有标题和样式 |
-| 3 | 没有「profile → 设备」的推送路径 | 缺失 | 设备永远黑 |
+`register_device` first held the profile write lock while it used `render_profile`.
+That function tried to get the same lock and stopped.
+The code first collects the instances, releases the lock, sends `willAppear`, and then uses `render_profile`.
 
-## 修复方案
+## Verification
 
-### 已修
+Commit `e2f4cce` imported 8 profiles with 165 keys and 68 images.
+The device showed 32 keys with no image push error.
+Five plugins started.
+The core tests include the four image source tests.
 
-**缺陷 1** —— 新增 `core/src/image_source.rs::resolve_image_bytes`，
-统一处理 data URI 和文件路径，带 4 个单元测试（含 Windows 路径带逗号的边界）。
-
-### 待修
-
-**缺陷 2 + 3** —— 在 core 里实现渲染器 `core/src/render.rs`：
-
-```rust
-pub fn render_key(state: &ActionState, fallback: Option<&str>) -> Option<String>
-```
-
-职责对应原版 `renderImage`：
-
-1. 取 `image_override` 或 `image`
-2. 解码（data URI 或文件）
-3. 按 `image_scale` 缩放居中，画到 144×144 画布
-4. 填 `background_colour`
-5. 用 `ab_glyph` 画 `text`（对齐、颜色、描边、下划线）
-6. 输出 `data:image/jpeg;base64,...`
-
-然后补推送路径：
-
-```rust
-pub async fn render_profile_to_device(device: &str) -> Result<()>
-```
-
-遍历选中 profile 的所有键，`render_key` 后调 `device::update_image`。
-
-触发点：
-- 设备连接完成（`device::init`）
-- 切换 profile（`set_selected_profile`）
-- 键位变化（`create_instance` / `remove_instance` / `move_instance`）
-- 插件 `setImage`（已有 `update_image` 路径，但要走渲染器）
-
-## 为什么必须自己做渲染
-
-零 webview 是硬约束，所以不能用 canvas。`ab_glyph` 是纯 Rust 字体光栅化，
-`sdkit/src/render/text.rs` 里已有验证过的实现（含 mmap 字体加载、换行、滚动），
-可以直接移植进 core。
-
-## 附带发现
-
-`core/src/device.rs` 里引用了 `generate_encoder_image`，但该函数在文件中
-不存在（编译能过说明在别处或已删除），修渲染器时一并确认。
+LeanDeck does not start HTML-only plugins because it has no webview.
+This limit is different from the display problem.
