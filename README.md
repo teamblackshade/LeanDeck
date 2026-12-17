@@ -1,22 +1,26 @@
 # LeanDeck
 
-LeanDeck is a native Windows host for Elgato Stream Deck. It is written in Rust.
+LeanDeck is a native, lightweight Windows desktop host for Elgato Stream Deck. It uses Rust and has a compact egui interface.
 
-LeanDeck drives Stream Deck hardware directly. It uses an egui interface and OpenGL. It does not use a webview. It runs plugins for the Elgato Stream Deck SDK over the local WebSocket protocol.
+LeanDeck controls Stream Deck hardware directly. It also runs plugins built for the Elgato Stream Deck SDK over the local WebSocket protocol. It does not use a webview.
 
 ![LeanDeck main window](docs/screenshots/main.png)
 
 ## Features
 
-- **Native interface**: egui and glow (OpenGL). LeanDeck does not use a webview.
-- **Plugin support**: plugins use the local WebSocket protocol. LeanDeck starts Node.js plugins on demand for the active page. It stops a plugin immediately when no page uses it. Node heap limits and a compile cache keep memory use low.
-- **Built-in actions**: hotkeys, text entry, URL and app launch, and media or brightness keys run in the host. Page and profile navigation also run in the host. These actions do not need a plugin process.
-- **Key renderer**: LeanDeck composes key images and text in Rust.
-- **Pages**: use the top bar to select a device or page and to rename a page. `+` creates a blank page. Delete removes a page after a confirmation. LeanDeck always keeps at least one page. The star marks a page as a favorite for this session. The page switcher is below the key grid.
-- **Keys and Plugins tabs**: the right side switches between the action library and plugin management.
-- **Action editor**: the form uses the `settings-schema.json` from the plugin. You can also edit raw JSON. LeanDeck rejects invalid JSON and keeps the stored settings.
-- **Autostart**: LeanDeck can start at sign-in through a shortcut in the Windows Startup folder.
-- **Tray**: close the window to hide LeanDeck in the tray. LeanDeck trims the working sets of its process and plugin processes after it hides.
+- **Native desktop interface**: LeanDeck draws its interface with egui and glow (OpenGL).
+- **Stream Deck plugin compatibility**: LeanDeck runs plugins that use the local WebSocket protocol. LeanDeck starts Node.js plugins on demand for the active page only. It stops them immediately when the page no longer references them. Node heap caps and a compile cache keep memory use low.
+- **Built-in actions**: LeanDeck runs common actions directly, without a plugin process. These include hotkeys, text entry, media and brightness keys, and page or profile navigation. Other actions open files, apps, and URLs.
+- **Native key image renderer**: LeanDeck composes and rasterizes key images in Rust. It also draws the key text.
+- **Pages and profiles**: A page is one key layout for a device. LeanDeck stores each page as a profile in its data files.
+  - The top bar has device and page selectors. You can rename a page in place.
+  - The `+` button creates a blank page.
+  - LeanDeck asks for confirmation before it removes a page. It always keeps at least one page.
+  - The star toggle marks the selected page as a favorite for the current session. The page switcher sits below the key grid.
+- **Right panel**: The right panel has two tabs, Keys and Plugins. The Keys tab shows the action library, and the Plugins tab shows plugin management.
+- **Action editor**: When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it.
+- **Autostart**: You can start LeanDeck automatically when you sign in to Windows. LeanDeck uses a shortcut in the Windows Startup folder.
+- **Tray behavior**: When you close the window, LeanDeck stays in the tray. While the window is hidden, LeanDeck trims the working sets of its process and its plugin processes.
 
 ![Plugins tab](docs/screenshots/plugins.png)
 
@@ -24,10 +28,11 @@ LeanDeck drives Stream Deck hardware directly. It uses an egui interface and Ope
 
 ## Requirements
 
-- Windows 10 or 11, x64.
-- Rust stable with the MSVC toolchain (edition 2024) to build from source.
-- Node.js 20 or newer only for Node-based plugins.
+- LeanDeck runs on Windows 10 or 11 (x64).
+- You need Node.js 20 or newer only for Node.js plugins.
 - LeanDeck does not need the WebView2 runtime.
+
+To build from source, you also need Rust stable with the MSVC toolchain (edition 2024).
 
 ## Install
 
@@ -46,32 +51,35 @@ cargo build --release -p leandeck-gui
 cargo test --workspace
 ```
 
-The release build writes `target\release\leandeck.exe`.
+The release build produces `target\release\leandeck.exe`.
 
-To build the Windows installer, install NSIS and run:
+To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-cd installer
 makensis /DVERSION=1.0.0 LeanDeck.nsi
 ```
 
 The installer goes to `dist\LeanDeck-1.0.0-x64-setup.exe`.
 
+The workspace has two crates:
+
 | Crate | Role |
 | --- | --- |
-| `leandeck-core` (`core/`) | Device control, plugin hosting, pages, built-in actions, key rendering |
-| `leandeck-gui` (`gui/`) | Native egui front end; builds `leandeck.exe` |
+| `leandeck-core` (`core/`) | Device control, plugin hosting, profiles, built-in actions, and key rendering |
+| `leandeck-gui` (`gui/`) | Native egui front end that builds the `leandeck` binary |
 
 ## Data locations
 
 | Data | Location |
 | --- | --- |
-| Configuration and pages | `%APPDATA%\opendeck` |
-| Plugins | `%APPDATA%\opendeck\plugins` |
+| Configuration and profiles | `%APPDATA%\opendeck` |
+| Installed plugins | `%APPDATA%\opendeck\plugins` |
 | Log file | `%LOCALAPPDATA%\opendeck\logs\leandeck.log` |
 
-Import Elgato plugins from the Plugins tab in the app. The folder names above are internal identifiers. LeanDeck keeps them unchanged for compatibility with current installations and pages.
+To import official Elgato plugins, use the Plugins tab in the app.
+
+The folder names above are internal identifiers. LeanDeck keeps them unchanged so that saved profiles and installed plugins continue to work.
 
 ## License
 
-LeanDeck uses the GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE.md](LICENSE.md) for the full text.
+You can use LeanDeck under the terms of the GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE.md](LICENSE.md) for the full text.
