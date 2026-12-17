@@ -20,7 +20,7 @@ Three defects caused this problem:
 ### Device access
 
 The device status was OK.
-The device class was HIDClass, and the instance ID was `USB\VID_0FD9&PID_008F\A00NA44333P0PM`.
+The device class was HIDClass, and the instance ID was `USB\VID_0FD9&PID_008F\<device serial>`.
 Only `leandeck.exe` held the HID handle.
 
 ### Profile data
@@ -40,7 +40,7 @@ The code did not decode a file path.
 
 ### No key renderer
 
-Upstream OpenDeck makes each key image in the Svelte `DeviceView`.
+The previous webview frontend made each key image in a Svelte `DeviceView`.
 A canvas puts the background color, the scaled image, the title text, and the OK or error icon together.
 `canvas.toDataURL("image/jpeg")` converts the result to a data URI.
 The frontend sends this URI to the backend, and the backend writes it to the device.
