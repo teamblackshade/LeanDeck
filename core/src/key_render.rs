@@ -137,7 +137,7 @@ fn render_signature(instance: &ActionInstance) -> String {
 
     // 运行绿点：进程状态变了必须重画。
     if let Some(path) = launch_path(instance) {
-        let _ = write!(sig, "{}|{}", path, crate::app_running::is_running(path));
+        let _ = write!(sig, "{}|{}", path, crate::app_running::is_running(&path));
     }
 
     sig
@@ -281,11 +281,7 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     // 注意 `picture` 此时可能来自 app_icon_for（系统图标），那种情况下
     // 图标是「我们补的」而不是用户配置的，标题仍然要画——否则快捷启动键
     // 只剩下一个图标，看不出是哪个应用。
-    let title = state
-        .text_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&state.text);
+    let title = display_title(instance, state);
     let has_title = !title.trim().is_empty();
 
     let icon_is_synthesised = picture.is_some() && state.image.trim().is_empty() && state.image_override.is_none();
@@ -377,7 +373,7 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     // Elgato 官方会在「已运行的应用」右上角画一个小绿点。用户靠它判断
     // 要不要再点一次，所以这是功能而不是装饰。
     if let Some(path) = launch_path(instance)
-        && crate::app_running::is_running(path)
+        && crate::app_running::is_running(&path)
     {
         draw_status_dot(&mut canvas);
     }
@@ -385,23 +381,38 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     Some(canvas)
 }
 
-/// 取出「打开应用」动作的启动路径，供图标和绿点共用。
-fn launch_path(instance: &ActionInstance) -> Option<&str> {
+/// 取出「打开应用」动作的当前启动路径，供图标和绿点共用。
+fn launch_path(instance: &ActionInstance) -> Option<String> {
     let uuid = instance.action.uuid.as_str();
     if !(uuid.ends_with("system.openapp") || uuid.ends_with("system.open") || uuid.ends_with("system.website")) {
         return None;
     }
 
-    instance
-        .settings
-        .get("exec")
-        .or_else(|| instance.settings.get("bundle_path"))
-        .or_else(|| instance.settings.get("source"))
-        .or_else(|| instance.settings.get("path"))
-        .or_else(|| instance.settings.get("app"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| !s.is_empty())
+    crate::builtin_actions::resolve_open_app_path(&instance.settings)
+}
+
+/// 按键上实际显示的标题。
+///
+/// 新放置的「Open Application」默认标题就是动作名；用户填好应用名后，
+/// 用 `settings.app_name` 替换这个占位标题，避免每个键都写着 Open Application。
+fn display_title<'a>(instance: &'a ActionInstance, state: &'a crate::shared::ActionState) -> &'a str {
+    let raw = state
+        .text_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&state.text);
+    if instance.action.uuid == "com.elgato.streamdeck.system.openapp"
+        && (raw.trim().is_empty() || raw == instance.action.name)
+        && let Some(name) = instance
+            .settings
+            .get("app_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
+    raw
 }
 
 /// 在键面底部铺一条半透明黑带，让叠在图标上的标题可读。
@@ -593,7 +604,7 @@ fn draw_status_dot(canvas: &mut RgbaImage) {
 /// `exec` → `bundle_path` → `source`（.lnk）→ `path` → `app`。
 fn app_icon_for(instance: &ActionInstance) -> Option<image::DynamicImage> {
     let path = launch_path(instance)?;
-    let uri = crate::app_icon::icon_data_uri(path)?;
+    let uri = crate::app_icon::icon_data_uri(&path)?;
     let bytes = crate::image_source::resolve_image_bytes(&uri).ok()?;
     image::load_from_memory(&bytes).ok()
 }
@@ -747,5 +758,23 @@ mod tests {
         let a = render_instance(&instance_with(with_title)).expect("有背景色就该出图");
         let b = render_instance(&instance_with(without_title)).expect("有背景色就该出图");
         assert_ne!(a, b, "没有图时标题必须画出来");
+    }
+
+    #[test]
+    fn open_app_uses_configured_app_name_for_default_title() {
+        let mut state = ActionState {
+            show: true,
+            text: "Open Application".to_owned(),
+            colour: "#ffffff".to_owned(),
+            ..Default::default()
+        };
+        let mut inst = instance_with(state.clone());
+        inst.action.uuid = "com.elgato.streamdeck.system.openapp".to_owned();
+        inst.action.name = "Open Application".to_owned();
+        inst.settings = serde_json::json!({ "app_name": "OpenCode" });
+        assert_eq!(display_title(&inst, &state), "OpenCode");
+
+        state.text = "我的应用".to_owned();
+        assert_eq!(display_title(&inst, &state), "我的应用");
     }
 }

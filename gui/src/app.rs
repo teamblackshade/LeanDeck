@@ -53,6 +53,78 @@ enum RightTab {
     Plugins,
 }
 
+/// 从动作库行拖出的数据。键格只接受这个类型的拖放负载。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActionDragPayload {
+    uuid: String,
+}
+
+/// 键格在当帧收到的交互结果。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KeyInteraction {
+    clicked: bool,
+    drop_hover: bool,
+    drop_uuid: Option<String>,
+}
+
+/// 动作库的一行：可点击，也可拖到键格上。
+fn action_row(ui: &mut egui::Ui, name: &str, uuid: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 21.0),
+        egui::Sense::click_and_drag(),
+    );
+    let dragging = resp.dragged();
+    if resp.hovered() || dragging {
+        let fill = if dragging {
+            ui.visuals().widgets.active.bg_fill
+        } else {
+            ui.visuals().widgets.hovered.bg_fill
+        };
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(13.0),
+        ui.visuals().text_color(),
+    );
+
+    resp.dnd_set_drag_payload(ActionDragPayload {
+        uuid: uuid.to_owned(),
+    });
+    if dragging {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    resp.on_hover_text(format!("{uuid}\n拖到键格上，或先选中键再点击"))
+}
+
+/// 读取键格响应当前的点击与拖放状态。
+fn key_interaction(resp: &egui::Response) -> KeyInteraction {
+    let drop_uuid = resp
+        .dnd_release_payload::<ActionDragPayload>()
+        .map(|payload| payload.uuid.clone());
+    let drop_hover = drop_uuid.is_some()
+        || resp.dnd_hover_payload::<ActionDragPayload>().is_some();
+    KeyInteraction {
+        clicked: resp.clicked(),
+        drop_hover,
+        drop_uuid,
+    }
+}
+
+/// 拖到已有动作的键上时，先确认再替换，避免误删原动作设置。
+#[derive(Debug, Clone)]
+struct PendingReplace {
+    slot: usize,
+    uuid: String,
+    new_name: String,
+    old_name: String,
+}
+
 pub struct LeanDeckApp {
     rx: Receiver<UiEvent>,
     visible: Arc<AtomicBool>,
@@ -106,6 +178,8 @@ pub struct LeanDeckApp {
     /// 被星标的页（仅本次运行内有效，官方那个星标也是收藏页）。
     starred: Vec<String>,
     confirm_delete: Option<String>,
+    /// 拖放/点击到已占用的键时，等待用户确认替换。
+    pending_replace: Option<PendingReplace>,
 
     /// 主窗口句柄。托盘图标挂在这个窗口上。
     hwnd: Option<isize>,
@@ -164,6 +238,7 @@ impl LeanDeckApp {
             creating_profile: false,
             starred: Vec::new(),
             confirm_delete: None,
+            pending_replace: None,
             hwnd: None,
             tray_ok: false,
             quitting: false,
@@ -900,6 +975,7 @@ impl LeanDeckApp {
         let cell = by_width.min(by_height).clamp(40.0, 132.0);
 
         let mut clicked: Option<usize> = None;
+        let mut dropped: Option<(usize, String)> = None;
         let ctx = ui.ctx().clone();
 
         // 键格在中间区域水平居中（官方布局四周留白更均匀）。
@@ -918,14 +994,25 @@ impl LeanDeckApp {
                             egui::vec2(cell, cell),
                             egui::Sense::click(),
                         );
+                        let interaction = key_interaction(&resp);
 
                         let selected = self.selected_slot == Some(idx);
-                        let bg = if selected {
+                        let bg = if interaction.drop_hover {
+                            egui::Color32::from_rgb(48, 88, 142)
+                        } else if selected {
                             egui::Color32::from_rgb(56, 104, 172)
                         } else {
                             egui::Color32::from_rgb(34, 36, 43)
                         };
                         ui.painter().rect_filled(rect, 8.0, bg);
+                        if interaction.drop_hover {
+                            ui.painter().rect_stroke(
+                                rect,
+                                8.0,
+                                egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 180, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
 
                         if let Some(inst) = slot {
                             if let Some(tex) = self.key_texture(&ctx, inst) {
@@ -954,8 +1041,11 @@ impl LeanDeckApp {
                             );
                         }
 
-                        if resp.clicked() {
+                        if interaction.clicked {
                             clicked = Some(idx);
+                        }
+                        if let Some(uuid) = interaction.drop_uuid {
+                            dropped = Some((idx, uuid));
                         }
 
                         if let Some(inst) = slot {
@@ -970,6 +1060,10 @@ impl LeanDeckApp {
             });
         });
 
+        if let Some((idx, uuid)) = dropped {
+            self.selected_slot = Some(idx);
+            self.place_action_at(&uuid, idx);
+        }
         if let Some(idx) = clicked {
             self.selected_slot = Some(idx);
             self.open_editor(idx);
@@ -1227,6 +1321,12 @@ impl LeanDeckApp {
         let mut place: Option<String> = None;
         let mut hint_no_slot = false;
 
+        ui.label(
+            egui::RichText::new("拖到键格上，或先选中键再点击。")
+                .small()
+                .weak(),
+        );
+
         egui::ScrollArea::vertical()
             .id_salt("action_scroll")
             .auto_shrink([false, false])
@@ -1242,29 +1342,8 @@ impl LeanDeckApp {
                         current_cat = cat.clone();
                     }
 
-                    // 官方那栏是纯文本行，不是一排按钮。这里自绘一行：
-                    // 悬停才出现底色，文字左对齐。
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 21.0),
-                        egui::Sense::click(),
-                    );
-                    if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            4.0,
-                            ui.visuals().widgets.hovered.bg_fill,
-                        );
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 8.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        name,
-                        egui::FontId::proportional(13.0),
-                        ui.visuals().text_color(),
-                    );
-
-                    if resp.on_hover_text(uuid.as_str()).clicked() {
+                    let resp = action_row(ui, name, uuid);
+                    if resp.clicked() {
                         if target_slot.is_some() {
                             place = Some(uuid.clone());
                         } else {
@@ -1287,11 +1366,15 @@ impl LeanDeckApp {
     }
 
     fn place_action(&mut self, uuid: &str) {
-        let (Some(device), Some(idx), Some(profile)) = (
-            self.selected_device.clone(),
-            self.selected_slot,
-            self.profile.clone(),
-        ) else {
+        let Some(idx) = self.selected_slot else {
+            self.error("先在设备页选一个键");
+            return;
+        };
+        self.place_action_at(uuid, idx);
+    }
+
+    fn place_action_at(&mut self, uuid: &str, idx: usize) {
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
             self.error("先在设备页选一个键");
             return;
         };
@@ -1306,6 +1389,62 @@ impl LeanDeckApp {
             return;
         };
 
+        if let Some(existing) = profile.keys.get(idx).and_then(|s| s.as_ref()) {
+            self.pending_replace = Some(PendingReplace {
+                slot: idx,
+                uuid: uuid.to_owned(),
+                new_name: action.name.clone(),
+                old_name: existing.action.name.clone(),
+            });
+            self.note(format!(
+                "键位 {} 已有动作「{}」，请确认替换",
+                idx + 1,
+                existing.action.name
+            ));
+            return;
+        }
+
+        self.commit_place_action(device, profile, action, idx, false);
+    }
+
+    fn confirm_replace(&mut self, pending: PendingReplace) {
+        self.pending_replace = None;
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+            self.error("当前页已不可用");
+            return;
+        };
+        let Some(action) = self
+            .categories
+            .iter()
+            .flat_map(|(_, c)| c.actions.iter())
+            .find(|a| a.uuid == pending.uuid)
+            .cloned()
+        else {
+            return;
+        };
+
+        let rt = crate::rt().clone();
+        if let Some(existing) = profile.keys.get(pending.slot).and_then(|s| s.as_ref()) {
+            let ctx = existing.context.clone();
+            if let Err(e) = rt.block_on(async {
+                leandeck_core::events::frontend::instances::remove_instance(ctx).await
+            }) {
+                self.error(format!("移除旧动作失败: {}", e.description));
+                return;
+            }
+        }
+
+        self.commit_place_action(device, profile, action, pending.slot, true);
+    }
+
+    fn commit_place_action(
+        &mut self,
+        device: String,
+        profile: Profile,
+        action: leandeck_core::shared::Action,
+        idx: usize,
+        replaced: bool,
+    ) {
         let context = leandeck_core::shared::Context {
             device,
             profile: profile.id,
@@ -1325,9 +1464,9 @@ impl LeanDeckApp {
             Ok(Some(_)) => {
                 self.reload_profile();
                 self.open_editor(idx);
-                self.note("已放置动作");
+                self.note(if replaced { "已替换动作" } else { "已放置动作" });
             }
-            Ok(None) => self.error("这个动作不支持键盘位置"),
+            Ok(None) => self.error("无法放置动作：这个动作不支持键盘位置"),
             Err(e) => self.error(format!("放置失败: {}", e.description)),
         }
     }
@@ -1839,6 +1978,43 @@ impl eframe::App for LeanDeckApp {
             }
         }
 
+        // 拖放/点击到已有动作的键：确认后再替换，避免误删原动作。
+        if let Some(pending) = self.pending_replace.clone() {
+            let mut do_replace = false;
+            let mut cancel = false;
+            egui::Window::new("替换按键动作")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "键位 {} 已有动作「{}」。",
+                        pending.slot + 1,
+                        pending.old_name
+                    ));
+                    ui.label(format!("用「{}」替换它？", pending.new_name));
+                    ui.label(
+                        egui::RichText::new("原动作的设置会一起删除，不可恢复。")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("替换").clicked() {
+                            do_replace = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if do_replace {
+                self.confirm_replace(pending);
+            } else if cancel {
+                self.pending_replace = None;
+            }
+        }
+
         // 设备页可见且窗口聚焦时，1 秒刷一次键面快照（内存克隆，无 I/O）。
         if self.tab == Tab::Deck && focused {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -1955,4 +2131,91 @@ fn install_fonts(ctx: &egui::Context) {
         list.insert(0, "cjk".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event as EguiEvent, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+    fn press(pos: Pos2, pressed: bool) -> EguiEvent {
+        EguiEvent::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_action_row_onto_a_key_reports_that_key_and_uuid() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut action_rect = Rect::NOTHING;
+        let mut key_rects = [Rect::NOTHING; 2];
+        let mut dropped: Option<(usize, String)> = None;
+
+        fn run_frame(
+            ctx: &egui::Context,
+            screen: Rect,
+            events: Vec<EguiEvent>,
+            action_rect: &mut Rect,
+            key_rects: &mut [Rect; 2],
+            dropped: &mut Option<(usize, String)>,
+        ) {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(egui::Id::new("test_actions"))
+                    .fixed_pos(Pos2::new(20.0, 20.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("test_action_scroll")
+                            .show(ui, |ui| {
+                                let resp = action_row(ui, "Open Application", "com.elgato.streamdeck.system.openapp");
+                                *action_rect = resp.rect;
+                            });
+                    });
+                egui::Area::new(egui::Id::new("test_keys"))
+                    .fixed_pos(Pos2::new(320.0, 20.0))
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            for (idx, rect) in key_rects.iter_mut().enumerate() {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(80.0, 80.0), egui::Sense::click());
+                                *rect = r;
+                                let interaction = key_interaction(&resp);
+                                if let Some(uuid) = interaction.drop_uuid {
+                                    *dropped = Some((idx, uuid));
+                                }
+                            }
+                        });
+                    });
+            });
+        }
+
+        // 两个预热帧让 Area 记录到稳定尺寸，再按真实位置开始拖拽。
+        run_frame(&ctx, screen, vec![], &mut action_rect, &mut key_rects, &mut dropped);
+        run_frame(&ctx, screen, vec![], &mut action_rect, &mut key_rects, &mut dropped);
+        assert!(action_rect.is_positive(), "应记录动作行区域");
+        assert!(key_rects.iter().all(|r| r.is_positive()), "应记录键格区域");
+
+        let start = action_rect.center();
+        let end = key_rects[1].center();
+        run_frame(&ctx, screen, vec![EguiEvent::PointerMoved(start), press(start, true)], &mut action_rect, &mut key_rects, &mut dropped);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            run_frame(&ctx, screen, vec![EguiEvent::PointerMoved(start + (end - start) * t)], &mut action_rect, &mut key_rects, &mut dropped);
+        }
+        run_frame(&ctx, screen, vec![press(end, false)], &mut action_rect, &mut key_rects, &mut dropped);
+
+        assert_eq!(
+            dropped,
+            Some((1, "com.elgato.streamdeck.system.openapp".to_owned())),
+            "松手时应把动作 uuid 投递到鼠标所在的键位"
+        );
+    }
 }

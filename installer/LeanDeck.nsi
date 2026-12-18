@@ -1,5 +1,5 @@
 ; LeanDeck Windows installer (per-user, no administrator rights required)
-; Build from this folder:  makensis /DVERSION=1.0.0 LeanDeck.nsi
+; Build from this folder:  makensis /DVERSION=1.0.1 LeanDeck.nsi
 
 Unicode true
 !include "MUI2.nsh"
@@ -7,7 +7,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.0.0"
+  !define VERSION "1.0.1"
 !endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\target\release\leandeck.exe"

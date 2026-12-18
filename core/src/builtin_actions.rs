@@ -274,6 +274,116 @@ pub fn is_open_app(uuid: &str) -> bool {
 	uuid == "com.elgato.streamdeck.system.openapp"
 }
 
+fn open_app_field<'a>(settings: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+	settings
+		.get(key)
+		.and_then(|v| v.as_str())
+		.map(strip_quotes)
+		.filter(|s| !s.is_empty())
+}
+
+/// 解析「打开应用」当前真正应该启动的路径。
+///
+/// 迁移来的 profile 保存的是安装时的 exe 路径。应用升级后可能改名或移动
+/// （例如 OpenCode 从 `OpenCode.exe` 变成 `opencode-desktop.exe`），但同一份
+/// `source` 开始菜单快捷方式会被安装器更新。这里先选实际存在的路径字段，
+/// 全部失效时从快捷方式读取当前目标；都不可用时返回原路径用于告警。
+pub fn resolve_open_app_path(settings: &serde_json::Value) -> Option<String> {
+	resolve_open_app_path_with(
+		settings,
+		&|path| std::path::Path::new(path).exists(),
+		&shortcut_target,
+	)
+}
+
+fn resolve_open_app_path_with(
+	settings: &serde_json::Value,
+	path_exists: &dyn Fn(&str) -> bool,
+	resolve_shortcut: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+	let mut original = None;
+	for key in ["exec", "bundle_path", "bundle_id", "path", "app"] {
+		let Some(path) = open_app_field(settings, key) else { continue };
+		if original.is_none() {
+			original = Some(path.to_owned());
+		}
+		if path_exists(path) {
+			// 用户把 .lnk 直接填进 exec/bundle_path 时，解析成真实 exe，
+			// 这样进程运行绿点、切前台和长按退出才能按 exe 名工作。
+			if path.to_ascii_lowercase().ends_with(".lnk")
+				&& let Some(target) = resolve_shortcut(path)
+			{
+				let target = strip_quotes(&target).trim().to_owned();
+				if !target.is_empty() && path_exists(&target) {
+					return Some(target);
+				}
+			}
+			return Some(path.to_owned());
+		}
+	}
+
+	if let Some(source) = open_app_field(settings, "source") {
+		if let Some(target) = resolve_shortcut(source) {
+			let target = strip_quotes(&target).trim().to_owned();
+			if !target.is_empty() && path_exists(&target) {
+				return Some(target);
+			}
+		}
+		if path_exists(source) {
+			return Some(source.to_owned());
+		}
+	}
+
+	original
+}
+
+/// 读取 Windows `.lnk` 快捷方式当前指向的可执行文件。
+#[cfg(windows)]
+fn shortcut_target(path: &str) -> Option<String> {
+	use std::os::windows::ffi::OsStrExt;
+
+	use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+	use windows::Win32::System::Com::{
+		CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+		CoUninitialize, IPersistFile, STGM_READ,
+	};
+	use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+	use windows::core::{Interface, PCWSTR};
+
+	let path = strip_quotes(path);
+	if !path.to_ascii_lowercase().ends_with(".lnk") {
+		return None;
+	}
+	let wide: Vec<u16> = std::ffi::OsStr::new(path)
+		.encode_wide()
+		.chain(std::iter::once(0))
+		.collect();
+
+	unsafe {
+		let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+		let initialized = init.is_ok();
+		let result = (|| -> windows::core::Result<String> {
+			let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+			let persist: IPersistFile = link.cast()?;
+			persist.Load(PCWSTR(wide.as_ptr()), STGM_READ)?;
+			let mut buf = vec![0u16; 32768];
+			let mut data: WIN32_FIND_DATAW = std::mem::zeroed();
+			link.GetPath(&mut buf, &mut data, 0)?;
+			let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+			Ok(String::from_utf16_lossy(&buf[..len]))
+		})();
+		if initialized {
+			CoUninitialize();
+		}
+		result.ok().filter(|s| !s.is_empty())
+	}
+}
+
+#[cfg(not(windows))]
+fn shortcut_target(_path: &str) -> Option<String> {
+	None
+}
+
 /// 处理一次「打开应用」按键。
 ///
 /// - 短按：应用没启动就启动；已在运行就切到前台并给焦点
@@ -283,20 +393,11 @@ pub fn is_open_app(uuid: &str) -> bool {
 /// 这两个行为是 Elgato 官方按键的默认交互，用户每天都用。
 pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool) -> anyhow::Result<()> {
 	let settings = &instance.settings;
-	let path = settings
-		.get("exec")
-		.or_else(|| settings.get("bundle_path"))
-		.or_else(|| settings.get("source"))
-		.or_else(|| settings.get("path"))
-		.or_else(|| settings.get("app"))
-		.and_then(|v| v.as_str())
-		.map(strip_quotes)
-		.filter(|s| !s.is_empty());
-
-	let Some(path) = path else {
+	let Some(path) = resolve_open_app_path(settings) else {
 		log::warn!("openapp 没有可用的启动路径: {settings}");
 		return Ok(());
 	};
+	let path = path.as_str();
 
 	let want_quit = settings
 		.get("long_press")
@@ -337,23 +438,11 @@ fn open_app(settings: &serde_json::Value) -> anyhow::Result<()> {
 	//
 	// 早期实现只读 path/app，而迁移过来的数据一个都没有，于是静默返回
 	// Ok(()) 什么也不做——「快捷启动全都没功能」就是这个原因。
-	let path = settings
-		.get("exec")
-		.or_else(|| settings.get("bundle_path"))
-		.or_else(|| settings.get("source"))
-		.or_else(|| settings.get("path"))
-		.or_else(|| settings.get("app"))
-		.and_then(|v| v.as_str());
-
-	let Some(path) = path else {
+	let Some(path) = resolve_open_app_path(settings) else {
 		log::warn!("openapp 没有可用的启动路径: {settings}");
 		return Ok(());
 	};
-
-	let path = strip_quotes(path);
-	if path.is_empty() {
-		return Ok(());
-	}
+	let path = path.as_str();
 
 	// 带参数的启动：`args` 是用户填的额外命令行参数。
 	let args = settings
@@ -450,4 +539,104 @@ async fn open_child_profile(context: &ActionContext, settings: &serde_json::Valu
 	// 前者会把当前 profile 压进导航栈，子页里的「返回上级」才能工作。
 	crate::events::frontend::profiles::navigate_to_profile(context.device.clone(), uuid.to_owned()).await?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn open_app_prefers_an_existing_later_executable_field() {
+		let settings = json!({
+			"exec": r"C:\Old\Missing.exe",
+			"bundle_path": r"C:\New\App.exe",
+			"source": r"C:\Users\me\Start Menu\App.lnk"
+		});
+		let exists = |p: &str| p == r"C:\New\App.exe";
+		let resolve = |_: &str| None;
+		assert_eq!(
+			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
+			Some(r"C:\New\App.exe")
+		);
+	}
+
+	#[test]
+	fn open_app_uses_shortcut_target_when_stored_executable_is_gone() {
+		let settings = json!({
+			"exec": r"C:\Old\OpenCode.exe",
+			"bundle_path": r"C:\Old\OpenCode.exe",
+			"source": r"C:\Users\me\Start Menu\OpenCode.lnk"
+		});
+		let exists = |p: &str| {
+			p == r"C:\Users\me\Start Menu\OpenCode.lnk" || p == r"C:\New\opencode-desktop.exe"
+		};
+		let resolve = |p: &str| {
+			(p == r"C:\Users\me\Start Menu\OpenCode.lnk").then(|| r"C:\New\opencode-desktop.exe".to_owned())
+		};
+		assert_eq!(
+			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
+			Some(r"C:\New\opencode-desktop.exe")
+		);
+	}
+
+	#[test]
+	fn open_app_resolves_executable_shortcut_used_as_exec() {
+		let settings = json!({
+			"exec": r"C:\Users\me\Start Menu\OpenCode.lnk",
+			"bundle_path": r"C:\Users\me\Start Menu\OpenCode.lnk"
+		});
+		let exists = |p: &str| {
+			p == r"C:\Users\me\Start Menu\OpenCode.lnk" || p == r"C:\Apps\opencode-desktop.exe"
+		};
+		let resolve = |p: &str| {
+			(p == r"C:\Users\me\Start Menu\OpenCode.lnk").then(|| r"C:\Apps\opencode-desktop.exe".to_owned())
+		};
+		assert_eq!(
+			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
+			Some(r"C:\Apps\opencode-desktop.exe"),
+			"exec 填成 .lnk 时也要解析到真实 exe，进程检测/切前台才有效"
+		);
+	}
+
+	#[test]
+	fn open_app_falls_back_to_existing_shortcut_if_resolution_fails() {
+		let settings = json!({
+			"exec": r"C:\Old\App.exe",
+			"source": r"C:\Users\me\Start Menu\App.lnk"
+		});
+		let exists = |p: &str| p == r"C:\Users\me\Start Menu\App.lnk";
+		let resolve = |_: &str| None;
+		assert_eq!(
+			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
+			Some(r"C:\Users\me\Start Menu\App.lnk")
+		);
+	}
+
+	#[test]
+	fn open_app_keeps_old_path_for_warning_when_nothing_exists() {
+		let settings = json!({ "exec": r"C:\Gone\App.exe", "source": r"C:\Gone\App.lnk" });
+		let exists = |_: &str| false;
+		let resolve = |_: &str| None;
+		assert_eq!(
+			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
+			Some(r"C:\Gone\App.exe")
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolves_installed_opencode_shortcut_if_present() {
+		let Ok(appdata) = std::env::var("APPDATA") else { return };
+		let lnk = std::path::PathBuf::from(appdata)
+			.join(r"Microsoft\Windows\Start Menu\Programs\OpenCode.lnk");
+		if !lnk.is_file() {
+			return;
+		}
+		let target = shortcut_target(&lnk.to_string_lossy()).expect("应能读取 OpenCode.lnk 的目标");
+		assert!(
+			std::path::Path::new(&target).is_file(),
+			"快捷方式目标应指向当前存在的 exe: {target}"
+		);
+	}
 }

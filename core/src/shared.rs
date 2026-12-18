@@ -541,8 +541,21 @@ fn builtin_action(name: &str, uuid: &str, tooltip: &str) -> Action {
 		"plugin": uuid.rsplit_once('.').map(|(p, _)| p).unwrap_or(uuid),
 		"tooltip": tooltip,
 		"controllers": ["Keypad"],
-		"states": [{ "image": "" }],
+		"states": [{ "image": "", "text": name, "show": true }],
 		"supported_in_multi_actions": true
 	}))
 	.expect("内置动作清单项格式固定，不会失败")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn builtin_action_state_has_a_visible_title() {
+		let action = builtin_action("Open Application", "com.elgato.streamdeck.system.openapp", "启动应用");
+		assert_eq!(action.states.len(), 1);
+		assert_eq!(action.states[0].text, "Open Application");
+		assert!(action.states[0].show);
+	}
 }

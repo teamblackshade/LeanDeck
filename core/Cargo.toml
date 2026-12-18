@@ -1,6 +1,6 @@
 [package]
 name = "leandeck-core"
-version = "1.0.0"
+version = "1.0.1"
 description = "LeanDeck core: Stream Deck device control, plugin hosting, profiles"
 authors = ["Team Blackshade"]
 license = "GPL-3.0-or-later"
@@ -57,6 +57,12 @@ memmap2 = "0.9"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# 解析 .lnk 快捷方式目标，修复应用升级改名后 Open Application 的旧路径。
+windows = { version = "0.61", features = [
+    "Win32_System_Com",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Power",

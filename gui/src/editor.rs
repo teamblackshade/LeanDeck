@@ -62,6 +62,137 @@ fn parse_json_text(text: &str) -> Result<Value, String> {
     }
 }
 
+/// 「Open Application」动作的常用字段，避免让用户直接手写整段 JSON。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenAppForm {
+    path: String,
+    args: String,
+    app_name: String,
+    bring_to_front: bool,
+    quit_on_long_press: bool,
+}
+
+fn first_setting_string(settings: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(value) = settings
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty())
+        {
+            return value.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn open_app_form_from_settings(settings: &Value) -> OpenAppForm {
+    OpenAppForm {
+        path: first_setting_string(settings, &["exec", "bundle_path", "bundle_id", "path", "app", "source"]),
+        args: settings
+            .get("args")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        app_name: settings
+            .get("app_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        bring_to_front: settings
+            .get("bring_to_front")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        quit_on_long_press: settings
+            .get("long_press")
+            .and_then(Value::as_str)
+            .map(|s| s.eq_ignore_ascii_case("quit"))
+            .unwrap_or(true),
+    }
+}
+
+fn write_open_app_form(settings: &mut Value, form: &OpenAppForm) {
+    if !settings.is_object() {
+        *settings = Value::Object(Default::default());
+    }
+    let Some(object) = settings.as_object_mut() else {
+        return;
+    };
+    let path = form.path.trim().trim_matches('"').trim();
+    if path.is_empty() {
+        object.remove("exec");
+        object.remove("bundle_path");
+        object.remove("bundle_id");
+    } else {
+        for key in ["exec", "bundle_path", "bundle_id"] {
+            object.insert(key.to_owned(), Value::String(path.to_owned()));
+        }
+    }
+    object.insert("args".to_owned(), Value::String(form.args.trim().to_owned()));
+    let derived = if form.app_name.trim().is_empty() && !path.is_empty() {
+        std::path::Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        form.app_name.trim().to_owned()
+    };
+    if !derived.is_empty() {
+        object.insert("app_name".to_owned(), Value::String(derived));
+    }
+    object.insert(
+        "bring_to_front".to_owned(),
+        Value::Bool(form.bring_to_front),
+    );
+    object.insert(
+        "long_press".to_owned(),
+        Value::String(if form.quit_on_long_press { "quit" } else { "" }.to_owned()),
+    );
+}
+
+fn open_app_form_ui(ui: &mut egui::Ui, form: &mut OpenAppForm) -> bool {
+    let before = form.clone();
+    ui.label(
+        egui::RichText::new("选择 .exe 或开始菜单 .lnk 快捷方式。应用升级改名后，快捷方式会自动跟随。")
+            .small()
+            .weak(),
+    );
+    ui.add_space(4.0);
+    egui::Grid::new("open_app_form_grid")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("应用路径");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.path)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"C:\...\App.exe 或 .lnk"),
+            );
+            ui.end_row();
+
+            ui.label("启动参数");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.args)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("可选"),
+            );
+            ui.end_row();
+
+            ui.label("显示名称");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.app_name)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("留空时取程序名"),
+            );
+            ui.end_row();
+        });
+    ui.add_space(2.0);
+    ui.checkbox(&mut form.bring_to_front, "应用已在运行时切到前台");
+    ui.checkbox(&mut form.quit_on_long_press, "长按退出应用");
+    before != *form
+}
+
 impl ActionEditor {
     pub fn new(instance: ActionInstance, plugin_dir: Option<&PathBuf>) -> Self {
         let (schema, schema_path) = load_schema(&instance, plugin_dir);
@@ -191,6 +322,53 @@ impl ActionEditor {
                                 let resp = ui.add(
                                     egui::TextEdit::multiline(&mut self.json_text)
                                         .desired_rows(12)
+                                        .desired_width(f32::INFINITY)
+                                        .code_editor(),
+                                );
+                                if resp.changed() {
+                                    self.sync_settings_from_json_text();
+                                }
+                                if let Some(err) = &self.json_error {
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .small()
+                                            .color(egui::Color32::from_rgb(230, 120, 110)),
+                                    );
+                                }
+                            });
+                    });
+            }
+            None if self.instance.action.uuid == "com.elgato.streamdeck.system.openapp" => {
+                let mut settings = self.instance.settings.clone();
+                if !settings.is_object() {
+                    settings = Value::Object(Default::default());
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("editor_open_app")
+                    .auto_shrink([false, false])
+                    .max_height(body_height)
+                    .show(ui, |ui| {
+                        let mut form = open_app_form_from_settings(&settings);
+                        if open_app_form_ui(ui, &mut form) {
+                            write_open_app_form(&mut settings, &form);
+                            changed = true;
+                        }
+                        if changed {
+                            self.instance.settings = settings.clone();
+                            self.dirty = true;
+                            if self.json_error.is_none() {
+                                self.json_text = serde_json::to_string_pretty(&self.instance.settings)
+                                    .unwrap_or_default();
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("原始 JSON")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.json_text)
+                                        .desired_rows(10)
                                         .desired_width(f32::INFINITY)
                                         .code_editor(),
                                 );
@@ -396,6 +574,20 @@ mod tests {
         ed
     }
 
+    fn editor_open_app() -> ActionEditor {
+        let inst: ActionInstance = serde_json::from_value(serde_json::json!({
+            "action": { "Name": "Open Application", "UUID": "com.elgato.streamdeck.system.openapp", "States": [] },
+            "context": "d.p.Keypad.0.0",
+            "states": [],
+            "current_state": 0,
+            "settings": {}
+        }))
+        .unwrap();
+        let mut ed = ActionEditor::new(inst, None);
+        ed.schema = None;
+        ed
+    }
+
     #[test]
     fn buttons_stay_inside_the_panel() {
         // 正文的 ScrollArea 会吃掉所有剩余高度，按钮行排在它后面时会被挤出
@@ -407,6 +599,7 @@ mod tests {
         for (label, mut ed) in [
             ("有 schema", editor_with_schema()),
             ("无 schema", editor_without_schema()),
+            ("Open Application", editor_open_app()),
         ] {
             let (avail, content) = run_editor(&mut ed);
             assert!(
@@ -454,5 +647,45 @@ mod tests {
         assert_eq!(ed.instance.settings["Hotkeys"][0]["NativeCode"], 7);
         assert!(ed.json_error.is_none());
         assert!(ed.dirty);
+    }
+
+    #[test]
+    fn open_app_form_roundtrips_into_launch_settings() {
+        let mut settings = serde_json::json!({
+            "exec": r"C:\Old\App.exe",
+            "bundle_path": r"C:\Old\App.exe",
+            "source": r"C:\Start Menu\App.lnk",
+            "bring_to_front": false,
+            "long_press": "nothing"
+        });
+        let mut form = open_app_form_from_settings(&settings);
+        assert_eq!(form.path, r"C:\Old\App.exe");
+        assert!(!form.bring_to_front);
+        assert!(!form.quit_on_long_press);
+
+        form.path = r"C:\New\renamed-app.exe".into();
+        form.args = "--new-window".into();
+        form.app_name = "OpenCode".into();
+        form.bring_to_front = true;
+        form.quit_on_long_press = true;
+        write_open_app_form(&mut settings, &form);
+
+        assert_eq!(settings["exec"], r"C:\New\renamed-app.exe");
+        assert_eq!(settings["bundle_path"], r"C:\New\renamed-app.exe");
+        assert_eq!(settings["bundle_id"], r"C:\New\renamed-app.exe");
+        assert_eq!(settings["args"], "--new-window");
+        assert_eq!(settings["app_name"], "OpenCode");
+        assert_eq!(settings["bring_to_front"], true);
+        assert_eq!(settings["long_press"], "quit");
+        assert_eq!(settings["source"], r"C:\Start Menu\App.lnk", "原快捷方式字段应保留");
+    }
+
+    #[test]
+    fn open_app_form_derives_name_from_new_path_when_empty() {
+        let mut settings = serde_json::json!({});
+        let mut form = open_app_form_from_settings(&settings);
+        form.path = r"C:\Apps\opencode-desktop.exe".into();
+        write_open_app_form(&mut settings, &form);
+        assert_eq!(settings["app_name"], "opencode-desktop");
     }
 }

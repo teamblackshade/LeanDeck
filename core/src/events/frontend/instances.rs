@@ -309,6 +309,20 @@ pub async fn key_moved(_app: &dyn crate::UiSink, context: Context, pressed: bool
 /// GUI（原生 Property Inspector）改完表单后调这个。等价于插件自己发
 /// `setSettings`，但发起方是宿主而不是插件，所以 `to_property_inspector`
 /// 恒为 `false`（我们不用 HTML PI）。
+#[derive(Debug, PartialEq, Eq)]
+enum SettingsUpdateTarget {
+	RepaintBuiltin,
+	NotifyPlugin,
+}
+
+fn settings_update_target(uuid: &str) -> SettingsUpdateTarget {
+	if crate::builtin_actions::handles(uuid) {
+		SettingsUpdateTarget::RepaintBuiltin
+	} else {
+		SettingsUpdateTarget::NotifyPlugin
+	}
+}
+
 pub async fn set_instance_settings(context: ActionContext, settings: serde_json::Value) -> Result<(), Error> {
 	let mut locks = acquire_locks_mut().await;
 
@@ -317,8 +331,12 @@ pub async fn set_instance_settings(context: ActionContext, settings: serde_json:
 		let clone = instance.clone();
 		mark_profile_stale(&context.device, &mut locks).await?;
 		drop(locks);
-		// 让插件立刻按新设置重绘
-		let _ = crate::events::outbound::settings::did_receive_settings(&clone, false).await;
+		match settings_update_target(&clone.action.uuid) {
+			SettingsUpdateTarget::RepaintBuiltin => crate::renderer::render_key(&clone).await,
+			SettingsUpdateTarget::NotifyPlugin => {
+				let _ = crate::events::outbound::settings::did_receive_settings(&clone, false).await;
+			}
+		}
 		return Ok(());
 	}
 
@@ -350,4 +368,21 @@ pub async fn set_instance_state_override(context: ActionContext, image_override:
 	let _ = crate::events::outbound::states::title_parameters_did_change(&clone, index as u16).await;
 	let _ = update_image(Context::from(&context), None).await;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn builtin_settings_apply_repaints_directly() {
+		assert_eq!(
+			settings_update_target("com.elgato.streamdeck.system.openapp"),
+			SettingsUpdateTarget::RepaintBuiltin
+		);
+		assert_eq!(
+			settings_update_target("com.teamblackshade.media-keys.cover"),
+			SettingsUpdateTarget::NotifyPlugin
+		);
+	}
 }
