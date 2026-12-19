@@ -37,9 +37,12 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.2-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
-2. Run the installer. It installs for the current user and does not need administrator rights.
-3. Start LeanDeck from the Start menu or the desktop shortcut.
+1. Download `LeanDeck-1.0.3-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+2. Exit LeanDeck from the tray if it is open.
+3. Run the installer. It installs for the current user and does not need administrator rights.
+4. Start LeanDeck from the Start menu or the desktop shortcut.
+
+The installer adds LeanDeck to the Start menu and starts it at sign-in. The desktop shortcut is an optional component and is off by default. You can change autostart in the LeanDeck settings.
 
 Exit LeanDeck from the tray before you install a newer version.
 
@@ -57,10 +60,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.2 LeanDeck.nsi
+makensis /DVERSION=1.0.3 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.2-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.3-x64-setup.exe`.
 
 The workspace has two crates:
 

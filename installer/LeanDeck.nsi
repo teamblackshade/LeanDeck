@@ -1,5 +1,5 @@
 ; LeanDeck Windows installer (per-user, no administrator rights required)
-; Build from this folder:  makensis /DVERSION=1.0.2 LeanDeck.nsi
+; Build from this folder:  makensis /DVERSION=1.0.3 LeanDeck.nsi
 
 Unicode true
 !include "MUI2.nsh"
@@ -7,7 +7,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.0.2"
+  !define VERSION "1.0.3"
 !endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\target\release\leandeck.exe"
@@ -63,8 +63,9 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 !insertmacro MUI_LANGUAGE "English"
 
 LangString DESC_SecMain ${LANG_ENGLISH} "LeanDeck application files (required)."
-LangString DESC_SecStartMenu ${LANG_ENGLISH} "Add LeanDeck to the Start menu."
-LangString DESC_SecDesktop ${LANG_ENGLISH} "Add a LeanDeck shortcut on the desktop."
+LangString DESC_SecStartMenu ${LANG_ENGLISH} "Add LeanDeck to the Start menu (recommended)."
+LangString DESC_SecDesktop ${LANG_ENGLISH} "Add a LeanDeck shortcut on the desktop (optional, not selected by default)."
+LangString DESC_SecStartup ${LANG_ENGLISH} "Start LeanDeck when you sign in to Windows."
 
 Section "LeanDeck (required)" SecMain
   SectionIn RO
@@ -78,6 +79,10 @@ Section "LeanDeck (required)" SecMain
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Comments" "Native lightweight host for Elgato Stream Deck"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${APP_URL}"
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "VersionMajor" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "VersionMinor" 0
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\${UNINSTALL_EXE}"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\${UNINSTALL_EXE}" /S'
@@ -91,17 +96,22 @@ SectionEnd
 Section "Start menu shortcut" SecStartMenu
   CreateDirectory "$SMPROGRAMS\LeanDeck"
   CreateShortcut "$SMPROGRAMS\LeanDeck\LeanDeck.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortcut "$SMPROGRAMS\LeanDeck\Uninstall LeanDeck.lnk" "$INSTDIR\${UNINSTALL_EXE}"
 SectionEnd
 
-Section "Desktop shortcut" SecDesktop
+; Desktop shortcut is optional and unselected by default. The user can select it on the components page.
+Section /o "Desktop shortcut" SecDesktop
   CreateShortcut "$DESKTOP\LeanDeck.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+SectionEnd
+
+Section "Start with Windows" SecStartup
+  CreateShortcut "$SMSTARTUP\LeanDeck.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_SecMain)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} $(DESC_SecStartMenu)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} $(DESC_SecDesktop)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} $(DESC_SecStartup)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
