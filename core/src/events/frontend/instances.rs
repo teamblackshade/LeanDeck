@@ -42,7 +42,11 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 
 		save_profile_now(&context.device, &mut locks).await?;
 		drop(locks);
-		let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
+		if crate::builtin_actions::handles(&instance.action.uuid) {
+			crate::renderer::render_key(&instance).await;
+		} else {
+			let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
+		}
 
 		let locks = acquire_locks().await;
 		let slot = get_slot(&context, &locks).await?.clone();
@@ -65,7 +69,12 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 		let slot = slot.clone();
 
 		save_profile_now(&context.device, &mut locks).await?;
-		let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
+		drop(locks);
+		if crate::builtin_actions::handles(&instance.action.uuid) {
+			crate::renderer::render_key(&instance).await;
+		} else {
+			let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
+		}
 
 		Ok(slot)
 	}
@@ -145,9 +154,15 @@ pub async fn move_instance(source: Context, destination: Context, retain: bool) 
 		*src = None;
 	}
 
-	let _ = crate::events::outbound::will_appear::will_appear(&new).await;
+	if !crate::builtin_actions::handles(&new.action.uuid) {
+		let _ = crate::events::outbound::will_appear::will_appear(&new).await;
+	}
 
 	save_profile_now(&destination.device, &mut locks).await?;
+	drop(locks);
+	if crate::builtin_actions::handles(&new.action.uuid) {
+		crate::renderer::render_key(&new).await;
+	}
 
 	Ok(Some(new))
 }

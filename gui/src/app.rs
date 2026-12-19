@@ -53,25 +53,107 @@ enum RightTab {
     Plugins,
 }
 
-/// 从动作库行拖出的数据。键格只接受这个类型的拖放负载。
+/// 拖放负载：动作库里的动作，或键格里已有的动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ActionDragPayload {
-    uuid: String,
+enum DragPayload {
+    LibraryAction { uuid: String },
+    Key { from: usize },
 }
 
 /// 键格在当帧收到的交互结果。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct KeyInteraction {
     clicked: bool,
+    double_clicked: bool,
     drop_hover: bool,
-    drop_uuid: Option<String>,
+    drop_payload: Option<DragPayload>,
+}
+
+/// 官方键格右键菜单的条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyMenuEntry {
+    Edit,
+    Copy,
+    Separator,
+    Delete,
+    Paste { enabled: bool },
+}
+
+/// 用户选中的键格菜单动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyMenuAction {
+    Edit,
+    Copy,
+    Delete,
+    Paste,
+}
+
+/// 有动作的键：编辑 / 复制 / 删除；空键：粘贴（剪贴板为空时禁用）。
+fn key_menu_entries(has_action: bool, can_paste: bool) -> Vec<KeyMenuEntry> {
+    if has_action {
+        vec![
+            KeyMenuEntry::Edit,
+            KeyMenuEntry::Copy,
+            KeyMenuEntry::Separator,
+            KeyMenuEntry::Delete,
+        ]
+    } else {
+        vec![KeyMenuEntry::Paste { enabled: can_paste }]
+    }
+}
+
+/// 在键格上挂右键菜单，返回用户这一帧点选的菜单项。
+fn key_context_menu(
+    resp: &egui::Response,
+    has_action: bool,
+    can_paste: bool,
+) -> Option<KeyMenuAction> {
+    let mut chosen = None;
+    let entries = key_menu_entries(has_action, can_paste);
+    resp.context_menu(|ui| {
+        for entry in entries {
+            match entry {
+                KeyMenuEntry::Edit => {
+                    if ui.button("编辑").clicked() {
+                        chosen = Some(KeyMenuAction::Edit);
+                        ui.close();
+                    }
+                }
+                KeyMenuEntry::Copy => {
+                    if ui.button("复制").clicked() {
+                        chosen = Some(KeyMenuAction::Copy);
+                        ui.close();
+                    }
+                }
+                KeyMenuEntry::Separator => {
+                    ui.separator();
+                }
+                KeyMenuEntry::Delete => {
+                    if ui.button("删除").clicked() {
+                        chosen = Some(KeyMenuAction::Delete);
+                        ui.close();
+                    }
+                }
+                KeyMenuEntry::Paste { enabled } => {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("粘贴"))
+                        .clicked()
+                    {
+                        chosen = Some(KeyMenuAction::Paste);
+                        ui.close();
+                    }
+                }
+            }
+        }
+    });
+    chosen
 }
 
 /// 动作库的一行：可点击，也可拖到键格上。
 fn action_row(ui: &mut egui::Ui, name: &str, uuid: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 21.0),
-        egui::Sense::click_and_drag(),
+        egui::Sense::CLICK | egui::Sense::DRAG,
     );
     let dragging = resp.dragged();
     if resp.hovered() || dragging {
@@ -90,7 +172,7 @@ fn action_row(ui: &mut egui::Ui, name: &str, uuid: &str) -> egui::Response {
         ui.visuals().text_color(),
     );
 
-    resp.dnd_set_drag_payload(ActionDragPayload {
+    resp.dnd_set_drag_payload(DragPayload::LibraryAction {
         uuid: uuid.to_owned(),
     });
     if dragging {
@@ -102,17 +184,18 @@ fn action_row(ui: &mut egui::Ui, name: &str, uuid: &str) -> egui::Response {
     resp.on_hover_text(format!("{uuid}\n拖到键格上，或先选中键再点击"))
 }
 
-/// 读取键格响应当前的点击与拖放状态。
+/// 读取键格响应当前的点击、双击与拖放状态。
 fn key_interaction(resp: &egui::Response) -> KeyInteraction {
-    let drop_uuid = resp
-        .dnd_release_payload::<ActionDragPayload>()
-        .map(|payload| payload.uuid.clone());
-    let drop_hover = drop_uuid.is_some()
-        || resp.dnd_hover_payload::<ActionDragPayload>().is_some();
+    let drop_payload = resp
+        .dnd_release_payload::<DragPayload>()
+        .map(|payload| (*payload).clone());
+    let drop_hover = drop_payload.is_some()
+        || resp.dnd_hover_payload::<DragPayload>().is_some();
     KeyInteraction {
         clicked: resp.clicked(),
+        double_clicked: resp.double_clicked(),
         drop_hover,
-        drop_uuid,
+        drop_payload,
     }
 }
 
@@ -138,6 +221,8 @@ pub struct LeanDeckApp {
     profiles: Vec<String>,
     profile: Option<Profile>,
     selected_slot: Option<usize>,
+    /// 复制按键动作时记录源位置，粘贴用 move_instance(retain=true)。
+    clipboard: Option<leandeck_core::shared::Context>,
 
     /// 当前 profile 所在的「页组」顺序（同组内的兄弟页）。
     ///
@@ -220,6 +305,7 @@ impl LeanDeckApp {
             profiles: Vec::new(),
             profile: None,
             selected_slot: None,
+            clipboard: None,
             page_group: Vec::new(),
             categories: Vec::new(),
             action_filter: String::new(),
@@ -975,7 +1061,10 @@ impl LeanDeckApp {
         let cell = by_width.min(by_height).clamp(40.0, 132.0);
 
         let mut clicked: Option<usize> = None;
-        let mut dropped: Option<(usize, String)> = None;
+        let mut double_clicked: Option<usize> = None;
+        let mut dropped: Option<(usize, DragPayload)> = None;
+        let mut menu_action: Option<(usize, KeyMenuAction)> = None;
+        let can_paste = self.clipboard.is_some();
         let ctx = ui.ctx().clone();
 
         // 键格在中间区域水平居中（官方布局四周留白更均匀）。
@@ -985,86 +1074,113 @@ impl LeanDeckApp {
             ui.add_space(grid_pad);
             egui::Grid::new("key_grid")
                 .spacing([6.0, 6.0])
-                .show(ui, |ui| {                for r in 0..rows {
-                    for c in 0..cols {
-                        let idx = r * cols + c;
-                        let slot = profile.keys.get(idx).and_then(|s| s.as_ref());
+                .show(ui, |ui| {
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let idx = r * cols + c;
+                            let slot = profile.keys.get(idx).and_then(|s| s.as_ref());
 
-                        let (rect, resp) = ui.allocate_exact_size(
-                            egui::vec2(cell, cell),
-                            egui::Sense::click(),
-                        );
-                        let interaction = key_interaction(&resp);
-
-                        let selected = self.selected_slot == Some(idx);
-                        let bg = if interaction.drop_hover {
-                            egui::Color32::from_rgb(48, 88, 142)
-                        } else if selected {
-                            egui::Color32::from_rgb(56, 104, 172)
-                        } else {
-                            egui::Color32::from_rgb(34, 36, 43)
-                        };
-                        ui.painter().rect_filled(rect, 8.0, bg);
-                        if interaction.drop_hover {
-                            ui.painter().rect_stroke(
-                                rect,
-                                8.0,
-                                egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 180, 255)),
-                                egui::StrokeKind::Inside,
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(cell, cell),
+                                egui::Sense::CLICK | egui::Sense::DRAG,
                             );
-                        }
+                            let interaction = key_interaction(&resp);
 
-                        if let Some(inst) = slot {
-                            if let Some(tex) = self.key_texture(&ctx, inst) {
-                                let size = tex.size_vec2();
-                                let scale =
-                                    (rect.width() / size.x).min(rect.height() / size.y);
-                                let draw =
-                                    egui::Rect::from_center_size(rect.center(), size * scale);
-                                ui.painter().image(
-                                    tex.id(),
-                                    draw,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    egui::Color32::WHITE,
+                            // 已有动作的键可拖到空键上移动；动作库仍可拖入。
+                            if slot.is_some() {
+                                resp.dnd_set_drag_payload(DragPayload::Key { from: idx });
+                            }
+
+                            let selected = self.selected_slot == Some(idx);
+                            let bg = if interaction.drop_hover {
+                                egui::Color32::from_rgb(48, 88, 142)
+                            } else if selected {
+                                egui::Color32::from_rgb(56, 104, 172)
+                            } else {
+                                egui::Color32::from_rgb(34, 36, 43)
+                            };
+                            ui.painter().rect_filled(rect, 8.0, bg);
+                            if interaction.drop_hover {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    8.0,
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 180, 255)),
+                                    egui::StrokeKind::Inside,
                                 );
                             }
-                        } else {
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                format!("{}", idx + 1),
-                                egui::FontId::proportional(13.0),
-                                egui::Color32::from_rgb(70, 74, 84),
-                            );
-                        }
 
-                        if interaction.clicked {
-                            clicked = Some(idx);
-                        }
-                        if let Some(uuid) = interaction.drop_uuid {
-                            dropped = Some((idx, uuid));
-                        }
+                            if let Some(inst) = slot {
+                                if let Some(tex) = self.key_texture(&ctx, inst) {
+                                    let size = tex.size_vec2();
+                                    let scale =
+                                        (rect.width() / size.x).min(rect.height() / size.y);
+                                    let draw =
+                                        egui::Rect::from_center_size(rect.center(), size * scale);
+                                    ui.painter().image(
+                                        tex.id(),
+                                        draw,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            } else {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{}", idx + 1),
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::from_rgb(70, 74, 84),
+                                );
+                            }
 
-                        if let Some(inst) = slot {
-                            resp.on_hover_text(format!(
-                                "{}\n{}\n{}",
-                                inst.action.name, inst.action.uuid, inst.context.position
-                            ));
+                            if slot.is_some() && resp.hovered() && !resp.dragged() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+
+                            if interaction.clicked {
+                                clicked = Some(idx);
+                            }
+                            if interaction.double_clicked {
+                                double_clicked = Some(idx);
+                            }
+                            if let Some(payload) = interaction.drop_payload {
+                                dropped = Some((idx, payload));
+                            }
+
+                            if let Some(inst) = slot {
+                                let resp = resp.on_hover_text(format!(
+                                    "{}\n{}\n{}.{}\n右键：编辑 / 复制 / 删除",
+                                    inst.action.name,
+                                    inst.action.uuid,
+                                    inst.context.position,
+                                    inst.context.index
+                                ));
+                                if let Some(action) = key_context_menu(&resp, true, can_paste) {
+                                    menu_action = Some((idx, action));
+                                }
+                            } else if let Some(action) = key_context_menu(&resp, false, can_paste) {
+                                menu_action = Some((idx, action));
+                            }
                         }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
-            });
+                });
         });
 
-        if let Some((idx, uuid)) = dropped {
-            self.selected_slot = Some(idx);
-            self.place_action_at(&uuid, idx);
+        if let Some((idx, payload)) = dropped {
+            self.handle_key_drop(idx, payload);
         }
-        if let Some(idx) = clicked {
+        if let Some((idx, action)) = menu_action {
+            self.handle_key_menu(idx, action);
+        }
+        if let Some(idx) = double_clicked {
+            self.selected_slot = Some(idx);
+            self.open_editor(idx);
+            self.trigger_slot_press(idx);
+        } else if let Some(idx) = clicked {
             self.selected_slot = Some(idx);
             self.open_editor(idx);
         }
@@ -1183,7 +1299,7 @@ impl LeanDeckApp {
             if self.selected_slot.is_none() {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("选择要配置操作的按键。")
+                        egui::RichText::new("选择要配置操作的按键。右键：编辑 / 复制 / 删除；拖动按键可换到空键；双击测试。")
                             .small()
                             .weak(),
                     );
@@ -1217,6 +1333,237 @@ impl LeanDeckApp {
         };
         let plugin_dir = leandeck_core::events::frontend::plugins::plugin_dir(&inst.action.plugin);
         self.editor = Some(ActionEditor::new(inst, plugin_dir.as_ref()));
+    }
+
+    fn handle_key_drop(&mut self, idx: usize, payload: DragPayload) {
+        match payload {
+            DragPayload::LibraryAction { uuid } => {
+                self.selected_slot = Some(idx);
+                self.place_action_at(&uuid, idx);
+            }
+            DragPayload::Key { from } => self.move_key_slot(from, idx),
+        }
+    }
+
+    /// 把已有动作的键拖到另一个空键上（官方交互：移动，不是复制）。
+    fn move_key_slot(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+            return;
+        };
+        if profile.keys.get(to).and_then(|s| s.as_ref()).is_some() {
+            self.error("目标按键已有动作，不能移动；请先删除目标动作");
+            return;
+        }
+        let Some(inst) = profile.keys.get(from).and_then(|s| s.as_ref()).cloned() else {
+            return;
+        };
+        let source = leandeck_core::shared::Context::from(&inst.context);
+        let destination = leandeck_core::shared::Context {
+            device,
+            profile: profile.id,
+            controller: "Keypad".to_owned(),
+            position: to as u8,
+        };
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::instances::move_instance(source, destination, false).await
+        }) {
+            Ok(Some(_)) => {
+                self.reload_profile();
+                self.selected_slot = Some(to);
+                self.open_editor(to);
+                self.note("已移动按键动作");
+            }
+            Ok(None) => self.error("移动失败：目标按键已有动作"),
+            Err(e) => self.error(format!("移动失败: {}", e.description)),
+        }
+    }
+
+    fn handle_key_menu(&mut self, idx: usize, action: KeyMenuAction) {
+        match action {
+            KeyMenuAction::Edit => {
+                if self
+                    .profile
+                    .as_ref()
+                    .and_then(|p| p.keys.get(idx))
+                    .is_some_and(|s| s.is_some())
+                {
+                    self.selected_slot = Some(idx);
+                    self.open_editor(idx);
+                }
+            }
+            KeyMenuAction::Copy => self.copy_slot(idx),
+            KeyMenuAction::Delete => self.delete_slot(idx),
+            KeyMenuAction::Paste => self.paste_to_slot(idx),
+        }
+    }
+
+    fn copy_slot(&mut self, idx: usize) {
+        let Some(inst) = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.keys.get(idx))
+            .and_then(|s| s.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
+        self.selected_slot = Some(idx);
+        self.note(format!("已复制按键动作「{}」", inst.action.name));
+    }
+
+    /// 右键「删除」/ Delete：与官方一致，直接清除该键动作并立即写回 profile。
+    fn delete_slot(&mut self, idx: usize) {
+        let Some(inst) = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.keys.get(idx))
+            .and_then(|s| s.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let deleted_ctx = leandeck_core::shared::Context::from(&inst.context);
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::instances::remove_instance(inst.context.clone()).await
+        }) {
+            Ok(()) => {
+                if self.selected_slot == Some(idx) {
+                    self.selected_slot = None;
+                    self.editor = None;
+                }
+                if self.clipboard.as_ref() == Some(&deleted_ctx) {
+                    self.clipboard = None;
+                }
+                self.reload_profile();
+                self.note(format!("已删除按键动作「{}」", inst.action.name));
+            }
+            Err(e) => {
+                self.selected_slot = Some(idx);
+                self.error(format!("删除失败: {}", e.description));
+            }
+        }
+    }
+
+    /// 右键空键「粘贴」/ Ctrl+V：把复制的按键动作放到这个空键上。
+    fn paste_to_slot(&mut self, idx: usize) {
+        let Some(source) = self.clipboard.clone() else {
+            self.note("没有可粘贴的按键动作");
+            return;
+        };
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+            return;
+        };
+        if profile.keys.get(idx).and_then(|s| s.as_ref()).is_some() {
+            self.note("目标按键已有动作，不能粘贴");
+            return;
+        }
+        let destination = leandeck_core::shared::Context {
+            device,
+            profile: profile.id,
+            controller: "Keypad".to_owned(),
+            position: idx as u8,
+        };
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::instances::move_instance(source, destination, true).await
+        }) {
+            Ok(Some(_)) => {
+                self.reload_profile();
+                self.selected_slot = Some(idx);
+                self.open_editor(idx);
+                self.note("已粘贴按键动作");
+            }
+            Ok(None) => self.error("粘贴失败：原按键已不存在或目标键不为空"),
+            Err(e) => self.error(format!("粘贴失败: {}", e.description)),
+        }
+    }
+
+    fn trigger_slot_press(&mut self, idx: usize) {
+        let Some(inst) = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.keys.get(idx))
+            .and_then(|s| s.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let rt = crate::rt().clone();
+        let ctx = leandeck_core::shared::Context::from(&inst.context);
+        let _ = rt.block_on(async {
+            leandeck_core::events::frontend::instances::trigger_virtual_press(ctx).await
+        });
+        self.note("已触发按键");
+    }
+
+    /// 键格键盘操作：Delete 删除、Ctrl+C/V 复制粘贴、F2 编辑、方向键移动选择。
+    fn handle_key_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Deck || ctx.wants_keyboard_input() {
+            return;
+        }
+        if self.confirm_delete.is_some() || self.pending_replace.is_some() {
+            return;
+        }
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| Some(&d.id) == self.selected_device.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let cols = device.columns.max(1) as usize;
+        let rows = device.rows.max(1) as usize;
+        let key_count = cols * rows;
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+            && let Some(idx) = self.selected_slot
+        {
+            self.copy_slot(idx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V))
+            && let Some(idx) = self.selected_slot
+        {
+            self.paste_to_slot(idx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+            && let Some(idx) = self.selected_slot
+        {
+            self.delete_slot(idx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+            && let Some(idx) = self.selected_slot
+        {
+            self.open_editor(idx);
+        }
+
+        let step = if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+            Some((0i32, -1i32))
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+            Some((0, 1))
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            Some((-1, 0))
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            Some((1, 0))
+        } else {
+            None
+        };
+        if let Some((dr, dc)) = step {
+            let current = self.selected_slot.unwrap_or(0).min(key_count.saturating_sub(1));
+            let row = (current / cols) as i32;
+            let col = (current % cols) as i32;
+            let next_row = (row + dr).clamp(0, rows as i32 - 1) as usize;
+            let next_col = (col + dc).clamp(0, cols as i32 - 1) as usize;
+            let idx = (next_row * cols + next_col).min(key_count.saturating_sub(1));
+            self.selected_slot = Some(idx);
+            self.open_editor(idx);
+        }
     }
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
@@ -1266,27 +1613,11 @@ impl LeanDeckApp {
         });
 
         if do_test {
-            let rt = crate::rt().clone();
-            let c = leandeck_core::shared::Context::from(&ctx);
-            let _ = rt.block_on(async {
-                leandeck_core::events::frontend::instances::trigger_virtual_press(c).await
-            });
-            self.note("已触发按键");
+            self.trigger_slot_press(ctx.position as usize);
         }
 
         if do_remove {
-            let rt = crate::rt().clone();
-            match rt.block_on(async {
-                leandeck_core::events::frontend::instances::remove_instance(ctx.clone()).await
-            }) {
-                Ok(()) => {
-                    self.editor = None;
-                    self.selected_slot = None;
-                    self.reload_profile();
-                    self.note("已删除");
-                }
-                Err(e) => self.error(format!("删除失败: {}", e.description)),
-            }
+            self.delete_slot(ctx.position as usize);
         }
     }
 
@@ -1922,6 +2253,9 @@ impl eframe::App for LeanDeckApp {
             }
         }
 
+        // 键格快捷键与官方保持一致：Delete / Ctrl+C / Ctrl+V / F2 / 方向键。
+        self.handle_key_shortcuts(ctx);
+
         // 顶栏：设备 / 页下拉，搜索、设置、菜单。没有左侧栏，对齐官方布局。
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| self.top_bar(ui));
 
@@ -2148,6 +2482,31 @@ mod tests {
     }
 
     #[test]
+    fn occupied_key_menu_offers_edit_copy_and_delete() {
+        assert_eq!(
+            key_menu_entries(true, false),
+            vec![
+                KeyMenuEntry::Edit,
+                KeyMenuEntry::Copy,
+                KeyMenuEntry::Separator,
+                KeyMenuEntry::Delete,
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_key_menu_only_offers_paste_and_respects_clipboard() {
+        assert_eq!(
+            key_menu_entries(false, false),
+            vec![KeyMenuEntry::Paste { enabled: false }]
+        );
+        assert_eq!(
+            key_menu_entries(false, true),
+            vec![KeyMenuEntry::Paste { enabled: true }]
+        );
+    }
+
+    #[test]
     fn dragging_action_row_onto_a_key_reports_that_key_and_uuid() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
@@ -2188,7 +2547,7 @@ mod tests {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(80.0, 80.0), egui::Sense::click());
                                 *rect = r;
                                 let interaction = key_interaction(&resp);
-                                if let Some(uuid) = interaction.drop_uuid {
+                                if let Some(DragPayload::LibraryAction { uuid }) = interaction.drop_payload {
                                     *dropped = Some((idx, uuid));
                                 }
                             }

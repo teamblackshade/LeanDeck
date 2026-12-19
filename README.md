@@ -19,6 +19,7 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
   - The star toggle marks the selected page as a favorite for the current session. The page switcher sits below the key grid.
 - **Right panel**: The right panel has two tabs, Keys and Plugins. The Keys tab shows the action library, and the Plugins tab shows plugin management. Drag an action from the Keys tab to a key. You can also select a key and click an action. LeanDeck asks for confirmation before it replaces another action.
 - **Action editor**: When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it. Open Application has fields for the app path, arguments, foreground behavior, and long-press behavior. Open Application follows the Start Menu shortcut when an app changes its executable name.
+- **Key grid actions**: Right-click a key with an action to edit, copy, or delete it. Right-click an empty key to paste a copied action. Press Delete to remove the selected action. Use `Ctrl+C` and `Ctrl+V` to copy and paste an action. Press F2 to edit the selected key. Double-click a key to test it. Drag a key with an action to an empty key to move it.
 - **Autostart**: You can start LeanDeck automatically when you sign in to Windows. LeanDeck uses a shortcut in the Windows Startup folder.
 - **Tray behavior**: When you close the window, LeanDeck stays in the tray. While the window is hidden, LeanDeck trims the working sets of its process and its plugin processes.
 
@@ -36,7 +37,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.1-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.2-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Run the installer. It installs for the current user and does not need administrator rights.
 3. Start LeanDeck from the Start menu or the desktop shortcut.
 
@@ -56,10 +57,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.1 LeanDeck.nsi
+makensis /DVERSION=1.0.2 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.1-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.2-x64-setup.exe`.
 
 The workspace has two crates:
 
