@@ -42,6 +42,8 @@ pub struct ActionEditor {
     pub dirty: bool,
     /// 原始 settings，用于「放弃」时还原。
     original: Value,
+    /// 原始 states（标题覆盖、背景色、是否显示标题），用于「放弃」时还原。
+    original_states: Vec<leandeck_core::shared::ActionState>,
     /// 原始 JSON 文本框的内容。
     ///
     /// 存字符串而不是 `Value`：用户在编辑过程中会打出非法 JSON（少个括号），
@@ -197,6 +199,7 @@ impl ActionEditor {
     pub fn new(instance: ActionInstance, plugin_dir: Option<&PathBuf>) -> Self {
         let (schema, schema_path) = load_schema(&instance, plugin_dir);
         let original = instance.settings.clone();
+        let original_states = instance.states.clone();
         // 文本框和 `instance.settings` 一开始必须一致：面板刚打开时两者若不同步，
         // 用户展开折叠区看到的是旧 JSON，一编辑就把刚在表单里改的内容悄悄覆盖掉。
         let json_text = serde_json::to_string_pretty(&instance.settings).unwrap_or_default();
@@ -206,6 +209,7 @@ impl ActionEditor {
             schema_path,
             dirty: false,
             original,
+            original_states,
             json_text,
             json_error: None,
         }
@@ -231,6 +235,73 @@ impl ActionEditor {
                 self.json_error = Some(e);
             }
         }
+    }
+
+    /// 官方属性面板最常用的两项：按键标题覆盖 / 是否显示标题 / 背景色。
+    ///
+    /// 直接改 `instance.states[current_state]`，Apply 时由
+    /// `set_instance_states` 写回 profile 并重绘键面。
+    fn appearance_ui(&mut self, ui: &mut egui::Ui) {
+        let index = self.instance.current_state as usize;
+        let Some(state) = self.instance.states.get_mut(index) else {
+            return;
+        };
+        let mut changed = false;
+        egui::Grid::new("action_appearance_grid")
+            .num_columns(2)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("按键标题");
+                let mut title = state.text_override.clone().unwrap_or_default();
+                let default_title = state.text.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut title)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(if default_title.is_empty() {
+                                "留空使用动作默认标题"
+                            } else {
+                                &default_title
+                            }),
+                    )
+                    .changed()
+                {
+                    state.text_override = (!title.trim().is_empty()).then_some(title.trim().to_owned());
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label("显示标题");
+                if ui.checkbox(&mut state.show, "").changed() {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label("背景色");
+                let hint = if state.background_colour.is_empty() || state.background_colour == "#000000" {
+                    "空或 #000000 表示默认深灰".to_owned()
+                } else {
+                    state.background_colour.clone()
+                };
+                let mut colour = state.background_colour.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut colour)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(hint),
+                    )
+                    .changed()
+                {
+                    state.background_colour = colour.trim().to_owned();
+                    changed = true;
+                }
+                ui.end_row();
+            });
+        if changed {
+            self.dirty = true;
+        }
+        ui.add_space(6.0);
+        ui.separator();
     }
 
     /// 渲染表单。
@@ -285,6 +356,7 @@ impl ActionEditor {
                     .auto_shrink([false, false])
                     .max_height(body_height)
                     .show(ui, |ui| {
+                        self.appearance_ui(ui);
                         if crate::schema_form::render(ui, &schema, &mut settings)
                             == crate::schema_form::Edit::Changed
                         {
@@ -348,6 +420,7 @@ impl ActionEditor {
                     .auto_shrink([false, false])
                     .max_height(body_height)
                     .show(ui, |ui| {
+                        self.appearance_ui(ui);
                         let mut form = open_app_form_from_settings(&settings);
                         if open_app_form_ui(ui, &mut form) {
                             write_open_app_form(&mut settings, &form);
@@ -386,18 +459,17 @@ impl ActionEditor {
                     });
             }
             None => {
-                ui.label(
-                    egui::RichText::new("这个动作没有 settings-schema.json，直接编辑 JSON：")
-                        .small()
-                        .weak(),
-                );
-                // 这里也走 `self.json_text`：原来每帧从 settings 重建的局部 String
-                // 会吃掉光标位置和还没写完整的非法文本，用户每敲一个字就跳回去。
                 egui::ScrollArea::vertical()
                     .id_salt("editor_raw")
                     .auto_shrink([false, false])
                     .max_height(body_height)
                     .show(ui, |ui| {
+                        self.appearance_ui(ui);
+                        ui.label(
+                            egui::RichText::new("这个动作没有 settings-schema.json，直接编辑 JSON：")
+                                .small()
+                                .weak(),
+                        );
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut self.json_text)
                                 .desired_rows(16)
@@ -441,6 +513,7 @@ impl ActionEditor {
                 .clicked()
             {
                 self.instance.settings = self.original.clone();
+                self.instance.states = self.original_states.clone();
                 // 文本框也要一起回滚：只还原 settings 会让面板显示一份用户已经
                 // 放弃的 JSON，下一次编辑又把它写回去，「放弃」就等于没放弃。
                 self.json_text = serde_json::to_string_pretty(&self.original).unwrap_or_default();

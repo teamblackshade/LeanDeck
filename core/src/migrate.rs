@@ -649,12 +649,14 @@ fn convert_action(
 	// 判断 `uuid == "opendeck.multiaction"` 永远不成立，宏按键按下去毫无反应。
 	let children = if action.uuid.ends_with("multiactions.routine") {
 		let mut kids = Vec::new();
-		for (group_index, group) in action.actions.iter().enumerate() {
-			for (child_index, child) in group.actions.iter().enumerate() {
+		for group in &action.actions {
+			for child in &group.actions {
 				if let Some(mut instance) =
 					convert_action(child, device, profile, position)
 				{
-					instance.context.index = (group_index * 100 + child_index) as u16;
+					// 子动作 index 必须从 1 开始：index 0 与父动作的
+					// ActionContext 完全相同，删除/改设置会误伤父动作。
+					instance.context.index = (kids.len() + 1) as u16;
 					kids.push(instance);
 				}
 			}

@@ -55,6 +55,19 @@ fn main() -> eframe::Result<()> {
         leandeck_core::plugin::initialise_plugins();
         // 时钟键需要随时间自己刷新。
         leandeck_core::renderer::spawn_clock_ticker();
+        // 空闲休眠 / 锁屏休眠 / 按应用自动切 profile。
+        // 这三个子系统以前从未启动，设置里的「睡眠超时」和
+        // 「锁屏时睡眠」等于没生效，应用联动 profile 也不会触发。
+        leandeck_core::device_sleep::init_device_sleep();
+        leandeck_core::power_events::init_power_events();
+        leandeck_core::application_watcher::init_application_watcher();
+        // 插件推来的标题/图片只标了 stale；定期落盘，重启后不丢。
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let _ = leandeck_core::store::profiles::flush_stale_profiles().await;
+            }
+        });
         // 设备热插拔轮询
         loop {
             leandeck_core::device::initialise_devices().await;

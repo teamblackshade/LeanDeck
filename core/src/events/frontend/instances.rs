@@ -42,9 +42,8 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 
 		save_profile_now(&context.device, &mut locks).await?;
 		drop(locks);
-		if crate::builtin_actions::handles(&instance.action.uuid) {
-			crate::renderer::render_key(&instance).await;
-		} else {
+		// 子动作不占键面；内置子动作只由父动作执行，不在这里重绘父键。
+		if !rendered_by_host(&instance.action.uuid) {
 			let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
 		}
 
@@ -70,7 +69,7 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 
 		save_profile_now(&context.device, &mut locks).await?;
 		drop(locks);
-		if crate::builtin_actions::handles(&instance.action.uuid) {
+		if rendered_by_host(&instance.action.uuid) {
 			crate::renderer::render_key(&instance).await;
 		} else {
 			let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
@@ -154,13 +153,13 @@ pub async fn move_instance(source: Context, destination: Context, retain: bool) 
 		*src = None;
 	}
 
-	if !crate::builtin_actions::handles(&new.action.uuid) {
+	if !rendered_by_host(&new.action.uuid) {
 		let _ = crate::events::outbound::will_appear::will_appear(&new).await;
 	}
 
 	save_profile_now(&destination.device, &mut locks).await?;
 	drop(locks);
-	if crate::builtin_actions::handles(&new.action.uuid) {
+	if rendered_by_host(&new.action.uuid) {
 		crate::renderer::render_key(&new).await;
 	}
 
@@ -221,6 +220,65 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 	save_profile_now(&context.device, &mut locks).await?;
 
 	Ok(())
+}
+
+/// 调整多动作 / 切换动作里子动作的顺序（官方可以拖动重排）。
+pub async fn move_child(parent_context: ActionContext, from: usize, to: usize) -> Result<serde_json::Value, Error> {
+	let mut locks = acquire_locks_mut().await;
+	let Some(parent) = get_instance_mut(&parent_context, &mut locks).await? else {
+		return Err(Error::new(format!("action instance {parent_context} not found")));
+	};
+	let Some(children) = parent.children.as_mut() else {
+		return Err(Error::new("这个动作没有子动作".to_owned()));
+	};
+	if from >= children.len() || to >= children.len() || from == to {
+		return Ok(parent.settings.clone());
+	}
+
+	// 子动作的 index 决定它在父动作里的位置，重排后必须重编号，
+	// 否则 remove_instance / keyDown 会按旧位置找错。
+	let child = children.remove(from);
+	children.insert(to, child);
+	renumber_children(children);
+
+	// delays[i] 是「第 i 个子动作之后」的等待时间，跟着子动作一起移动。
+	if parent.action.uuid == "opendeck.multiaction"
+		&& let Some(delays) = parent
+			.settings
+			.as_object_mut()
+			.and_then(|map| map.get_mut("delays"))
+			.and_then(|v| v.as_array_mut())
+		&& from < delays.len()
+		&& to < delays.len()
+	{
+		let delay = delays.remove(from);
+		delays.insert(to, delay);
+	}
+
+	let settings = parent.settings.clone();
+	save_profile_now(&parent_context.device, &mut locks).await?;
+	Ok(settings)
+}
+
+/// 重排后让子动作 index 保持 1..=len，`remove_instance` 才能按位置找到。
+fn renumber_children(children: &mut [crate::shared::ActionInstance]) {
+	for (index, child) in children.iter_mut().enumerate() {
+		child.context.index = index as u16 + 1;
+	}
+}
+
+/// 纯函数版子动作重排，便于单测。
+#[cfg(test)]
+fn reorder_children(children: &mut Vec<(String, u16)>, from: usize, to: usize) -> Vec<String> {
+	if from >= children.len() || to >= children.len() || from == to {
+		return children.iter().map(|(name, _)| name.clone()).collect();
+	}
+	let child = children.remove(from);
+	children.insert(to, child);
+	for (index, (_, child_index)) in children.iter_mut().enumerate() {
+		*child_index = index as u16 + 1;
+	}
+	children.iter().map(|(name, _)| name.clone()).collect()
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -330,8 +388,12 @@ enum SettingsUpdateTarget {
 	NotifyPlugin,
 }
 
+fn rendered_by_host(uuid: &str) -> bool {
+	crate::builtin_actions::handles(uuid) || matches!(uuid, "opendeck.multiaction" | "opendeck.toggleaction")
+}
+
 fn settings_update_target(uuid: &str) -> SettingsUpdateTarget {
-	if crate::builtin_actions::handles(uuid) {
+	if rendered_by_host(uuid) {
 		SettingsUpdateTarget::RepaintBuiltin
 	} else {
 		SettingsUpdateTarget::NotifyPlugin
@@ -345,6 +407,9 @@ pub async fn set_instance_settings(context: ActionContext, settings: serde_json:
 		instance.settings = settings;
 		let clone = instance.clone();
 		mark_profile_stale(&context.device, &mut locks).await?;
+		// 立即落盘：插件推来的标题/图片也要在重启后保留，
+		// 不能只靠退出时的 flush（崩溃或强杀就丢了）。
+		let _ = save_profile_now(&context.device, &mut locks).await;
 		drop(locks);
 		match settings_update_target(&clone.action.uuid) {
 			SettingsUpdateTarget::RepaintBuiltin => crate::renderer::render_key(&clone).await,
@@ -355,6 +420,39 @@ pub async fn set_instance_settings(context: ActionContext, settings: serde_json:
 		return Ok(());
 	}
 
+	Err(Error::new(format!("action instance {context} not found")))
+}
+
+/// 把编辑器里的状态（标题覆盖、是否显示标题、背景色、图标覆盖等）写回。
+pub async fn set_instance_states(
+	context: ActionContext,
+	states: Vec<crate::shared::ActionState>,
+) -> Result<(), Error> {
+	let mut locks = acquire_locks_mut().await;
+	if let Some(instance) = get_instance_mut(&context, &mut locks).await? {
+		if states.len() == instance.states.len() {
+			instance.states = states;
+		} else if let Some(state) = states.into_iter().next() {
+			let index = instance.current_state as usize;
+			if index < instance.states.len() {
+				instance.states[index] = state;
+			}
+		}
+		let clone = instance.clone();
+		mark_profile_stale(&context.device, &mut locks).await?;
+		let _ = save_profile_now(&context.device, &mut locks).await;
+		drop(locks);
+		if rendered_by_host(&clone.action.uuid) {
+			crate::renderer::render_key(&clone).await;
+		} else {
+			let _ = crate::events::outbound::states::title_parameters_did_change(
+				&clone,
+				clone.current_state,
+			)
+			.await;
+		}
+		return Ok(());
+	}
 	Err(Error::new(format!("action instance {context} not found")))
 }
 
@@ -399,5 +497,37 @@ mod tests {
 			settings_update_target("com.teamblackshade.media-keys.cover"),
 			SettingsUpdateTarget::NotifyPlugin
 		);
+		assert_eq!(
+			settings_update_target("opendeck.multiaction"),
+			SettingsUpdateTarget::RepaintBuiltin
+		);
+		assert_eq!(
+			settings_update_target("opendeck.toggleaction"),
+			SettingsUpdateTarget::RepaintBuiltin
+		);
+	}
+
+	#[test]
+	fn move_child_reorders_and_renumbers_children() {
+		// 官方可以拖动重排多动作子动作。重排后子动作 index 必须连续，
+		// 否则 remove_instance / keyDown 会按旧位置找错。
+		let mut children = vec![
+			("A".to_owned(), 1u16),
+			("B".to_owned(), 2),
+			("C".to_owned(), 3),
+		];
+		let order = reorder_children(&mut children, 0, 2);
+		assert_eq!(order, vec!["B", "C", "A"]);
+		assert_eq!(
+			children.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+			vec![1, 2, 3]
+		);
+	}
+
+	#[test]
+	fn move_child_keeps_order_when_indices_are_invalid() {
+		let mut children = vec![("A".to_owned(), 1u16), ("B".to_owned(), 2)];
+		let order = reorder_children(&mut children, 5, 0);
+		assert_eq!(order, vec!["A", "B"]);
 	}
 }

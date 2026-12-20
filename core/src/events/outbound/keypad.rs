@@ -47,6 +47,24 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		drop(locks);
 
 		for (i, child) in children.iter().enumerate() {
+			// 内置动作（hotkey / text / openapp / 翻页…）没有插件进程，
+			// 直接由 core 执行；否则事件会永远排在队列里，宏按键看起来没反应。
+			if crate::builtin_actions::handles(&child.action.uuid) {
+				if !crate::builtin_actions::is_open_app(&child.action.uuid) {
+					let clone = child.clone();
+					match crate::builtin_actions::execute(&clone).await {
+						Ok(true) => {}
+						Ok(false) => log::warn!("宏里的内置动作未实现: {}", clone.action.uuid),
+						Err(error) => log::warn!("宏里的内置动作失败 {}: {error}", clone.action.uuid),
+					}
+				}
+				let delay = delays.get(i).copied().unwrap_or(100);
+				if delay > 0 {
+					tokio::time::sleep(Duration::from_millis(delay)).await;
+				}
+				continue;
+			}
+
 			send_to_plugin(
 				&child.action.plugin,
 				&KeyEvent {
@@ -96,6 +114,13 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		}
 
 		mark_profile_stale(device, &mut locks).await?;
+		// 多动作执行后子动作状态可能改变，父键面要跟着重绘。
+		if let Some(parent) = get_slot_mut(&context, &mut locks).await? {
+			let parent = parent.clone();
+			drop(locks);
+			crate::renderer::render_key(&parent).await;
+			return Ok(());
+		}
 	} else if instance.action.uuid == "opendeck.toggleaction" {
 		let children = instance.children.as_ref().unwrap();
 		if children.is_empty() {
@@ -200,18 +225,33 @@ pub async fn key_up(device: &str, key: u8) -> Result<(), anyhow::Error> {
 			return Ok(());
 		}
 		let child = &children[index];
-		send_to_plugin(
-			&child.action.plugin,
-			&KeyEvent {
-				event: "keyUp",
-				action: child.action.uuid.clone(),
-				context: child.context.clone(),
-				device: child.context.device.clone(),
-				payload: GenericInstancePayload::new(child),
-			},
-		)
-		.await?;
+		if crate::builtin_actions::handles(&child.action.uuid) {
+			let clone = child.clone();
+			match crate::builtin_actions::execute(&clone).await {
+				Ok(true) => {}
+				Ok(false) => log::warn!("切换动作里的内置动作未实现: {}", clone.action.uuid),
+				Err(error) => log::warn!("切换动作里的内置动作失败 {}: {error}", clone.action.uuid),
+			}
+		} else {
+			send_to_plugin(
+				&child.action.plugin,
+				&KeyEvent {
+					event: "keyUp",
+					action: child.action.uuid.clone(),
+					context: child.context.clone(),
+					device: child.context.device.clone(),
+					payload: GenericInstancePayload::new(child),
+				},
+			)
+			.await?;
+		}
 		instance.current_state = ((index + 1) % instance.children.as_ref().unwrap().len()) as u16;
+		// 切换后键面要换成新的子动作，否则硬件一直显示旧图标。
+		let parent = instance.clone();
+		let _ = update_state(crate::ui(), parent.context.clone(), &mut locks).await;
+		drop(locks);
+		crate::renderer::render_key(&parent).await;
+		return Ok(());
 	} else if instance.action.uuid != "opendeck.multiaction" {
 		if instance.states.len() == 2 && !instance.action.disable_automatic_states {
 			instance.current_state = (instance.current_state + 1) % (instance.states.len() as u16);

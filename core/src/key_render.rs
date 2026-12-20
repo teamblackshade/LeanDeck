@@ -80,6 +80,22 @@ fn render_signature(instance: &ActionInstance) -> String {
         instance.context.device, instance.context.profile, instance.context.position
     );
 
+    // Toggle Action 键面显示当前子动作，签名也要跟着当前子动作变化。
+    if instance.action.uuid == "opendeck.toggleaction"
+        && let Some(child) = instance
+            .children
+            .as_ref()
+            .and_then(|children| children.get(instance.current_state as usize))
+    {
+        let _ = write!(
+            sig,
+            "toggle|{}|{}",
+            instance.current_state,
+            render_signature(child)
+        );
+        return sig;
+    }
+
     // 时钟：动态内容。
     //
     // 这里**不能**调 `clock::face` 再拿 `face.time` 当签名——那要算时区、
@@ -206,6 +222,16 @@ pub fn render_instance(instance: &ActionInstance) -> Option<String> {
 /// 硬件走 [`render_instance`]（要 JPEG data URI），GUI 走这里直接拿像素
 /// 建纹理——省掉一次 JPEG 编码再解码的往返，也保证两边画面**完全一致**。
 pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
+    // Toggle Action 的键面跟当前选中的子动作一致。
+    if instance.action.uuid == "opendeck.toggleaction"
+        && let Some(child) = instance
+            .children
+            .as_ref()
+            .and_then(|children| children.get(instance.current_state as usize))
+    {
+        return render_canvas(child);
+    }
+
     let state = instance
         .states
         .get(instance.current_state as usize)
@@ -758,6 +784,41 @@ mod tests {
         let a = render_instance(&instance_with(with_title)).expect("有背景色就该出图");
         let b = render_instance(&instance_with(without_title)).expect("有背景色就该出图");
         assert_ne!(a, b, "没有图时标题必须画出来");
+    }
+
+    #[test]
+    fn toggle_action_renders_active_child() {
+        let mut first = instance_with(ActionState {
+            text: "First".to_owned(),
+            colour: "#ffffff".to_owned(),
+            ..Default::default()
+        });
+        first.action.uuid = "test.first".to_owned();
+        first.action.name = "First".to_owned();
+        first.context.index = 1;
+
+        let mut second = instance_with(ActionState {
+            text: "Second".to_owned(),
+            colour: "#00ff00".to_owned(),
+            ..Default::default()
+        });
+        second.action.uuid = "test.second".to_owned();
+        second.action.name = "Second".to_owned();
+        second.context.index = 2;
+
+        let mut toggle = instance_with(ActionState {
+            text: "Toggle Action".to_owned(),
+            ..Default::default()
+        });
+        toggle.action.uuid = "opendeck.toggleaction".to_owned();
+        toggle.action.name = "Toggle Action".to_owned();
+        toggle.children = Some(vec![first.clone(), second.clone()]);
+        toggle.current_state = 0;
+        assert_eq!(render_canvas(&toggle), render_canvas(&first));
+        let sig0 = render_signature(&toggle);
+        toggle.current_state = 1;
+        assert_eq!(render_canvas(&toggle), render_canvas(&second));
+        assert_ne!(sig0, render_signature(&toggle), "切换子动作后签名必须变化");
     }
 
     #[test]

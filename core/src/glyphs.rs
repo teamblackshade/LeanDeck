@@ -30,6 +30,10 @@ pub enum Glyph {
     PageNext,
     /// 上一页：向左的箭头。
     PagePrevious,
+    /// 多动作：叠放的方块。
+    MultiAction,
+    /// 切换动作：循环箭头。
+    ToggleAction,
 }
 
 /// 这个动作该用哪个图标。返回 `None` 表示不该画图标。
@@ -42,6 +46,8 @@ pub fn glyph_for(uuid: &str, settings: &serde_json::Value) -> Option<Glyph> {
         "com.elgato.streamdeck.system.sleep" => Some(Glyph::Sleep),
         "com.elgato.streamdeck.page.next" => Some(Glyph::PageNext),
         "com.elgato.streamdeck.page.previous" => Some(Glyph::PagePrevious),
+        "opendeck.multiaction" => Some(Glyph::MultiAction),
+        "opendeck.toggleaction" => Some(Glyph::ToggleAction),
         "com.elgato.streamdeck.system.hotkey" => hotkey_glyph(settings),
         _ => None,
     }
@@ -89,6 +95,8 @@ pub fn draw(canvas: &mut RgbaImage, glyph: Glyph) {
         Glyph::Sleep => draw_sleep(canvas, size),
         Glyph::PageNext => draw_arrow(canvas, size, true),
         Glyph::PagePrevious => draw_arrow(canvas, size, false),
+        Glyph::MultiAction => draw_multi_action(canvas, size),
+        Glyph::ToggleAction => draw_toggle_action(canvas, size),
     }
 }
 
@@ -211,6 +219,63 @@ fn draw_sleep(canvas: &mut RgbaImage, size: f32) {
 /// `宽-1-x`）。用 `宽` 会整体偏半个像素，左右箭头差一格。
 ///
 /// `right` 为真时向右，否则向左。
+fn draw_multi_action(canvas: &mut RgbaImage, size: f32) {
+    let thick = (size * 0.035).max(2.0);
+    let w = size * 0.42;
+    let h = size * 0.26;
+    let left = size * 0.29;
+    let top = size * 0.20;
+
+    for offset in 0..3 {
+        let dy = top + offset as f32 * size * 0.14;
+        rounded_rect_ring(canvas, left, dy, w, h, size * 0.04, thick, FG);
+    }
+}
+
+/// 切换动作：两个循环箭头，表示「在多个动作间循环」。
+fn draw_toggle_action(canvas: &mut RgbaImage, size: f32) {
+    let thick = (size * 0.045).max(2.0);
+    let cx = size * 0.5;
+    let cy = size * 0.48;
+    let radius = size * 0.22;
+
+    for (start, end) in [
+        (std::f32::consts::PI * 0.15, std::f32::consts::PI * 0.85),
+        (std::f32::consts::PI * 1.15, std::f32::consts::PI * 1.85),
+    ] {
+        let steps = 28;
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..=steps {
+            let t = start + (end - start) * i as f32 / steps as f32;
+            let p = (cx + radius * t.cos(), cy + radius * t.sin());
+            if let Some((px, py)) = prev {
+                line(canvas, px, py, p.0, p.1, thick, FG);
+            }
+            prev = Some(p);
+        }
+        // 箭头头部：沿圆弧切线方向张开。
+        if let Some((px, py)) = prev {
+            let arm = size * 0.09;
+            let tangent = if end < std::f32::consts::PI {
+                end + std::f32::consts::FRAC_PI_2
+            } else {
+                end - std::f32::consts::FRAC_PI_2
+            };
+            for spread in [-0.6f32, 0.6] {
+                line(
+                    canvas,
+                    px,
+                    py,
+                    px + arm * (tangent + spread).cos(),
+                    py + arm * (tangent + spread).sin(),
+                    thick,
+                    FG,
+                );
+            }
+        }
+    }
+}
+
 fn draw_arrow(canvas: &mut RgbaImage, size: f32, right: bool) {
     let thick = (size * 0.05).max(2.0);
     let w = canvas.width() as f32 - 1.0;
@@ -548,11 +613,20 @@ mod tests {
             Glyph::Sleep,
             Glyph::PageNext,
             Glyph::PagePrevious,
+            Glyph::MultiAction,
+            Glyph::ToggleAction,
         ] {
             let mut canvas = blank();
             draw(&mut canvas, glyph);
             assert!(painted(&canvas) > 200, "{glyph:?} 画得太少了");
         }
+    }
+
+    #[test]
+    fn multi_and_toggle_actions_have_glyphs() {
+        let none = serde_json::json!({});
+        assert_eq!(glyph_for("opendeck.multiaction", &none), Some(Glyph::MultiAction));
+        assert_eq!(glyph_for("opendeck.toggleaction", &none), Some(Glyph::ToggleAction));
     }
 
     /// 翻页箭头必须视觉居中——用户明确要求过。

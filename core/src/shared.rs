@@ -483,7 +483,7 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 						"uuid": "opendeck.multiaction",
 						"tooltip": "Execute multiple actions",
 						"controllers": [ "Keypad" ],
-						"states": [ { "image": "opendeck/multi-action.png" } ],
+						"states": [ { "image": "opendeck/multi-action.png", "text": "Multi Action", "show": true } ],
 						"supported_in_multi_actions": false
 					}
 				))
@@ -496,7 +496,7 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 						"uuid": "opendeck.toggleaction",
 						"tooltip": "Cycle through multiple actions",
 						"controllers": [ "Keypad" ],
-						"states": [ { "image": "opendeck/toggle-action.png" } ],
+						"states": [ { "image": "opendeck/toggle-action.png", "text": "Toggle Action", "show": true } ],
 						"supported_in_multi_actions": false
 					}
 				))
@@ -557,5 +557,25 @@ mod tests {
 		assert_eq!(action.states.len(), 1);
 		assert_eq!(action.states[0].text, "Open Application");
 		assert!(action.states[0].show);
+	}
+
+	#[test]
+	fn multi_and_toggle_actions_are_listed_with_titles() {
+		let categories = futures::executor::block_on(CATEGORIES.read());
+		let actions = &categories
+			.get(PRODUCT_NAME)
+			.expect("应该有 LeanDeck 分类")
+			.actions;
+		let multi = actions
+			.iter()
+			.find(|a| a.uuid == "opendeck.multiaction")
+			.expect("动作库应该列出 Multi Action");
+		let toggle = actions
+			.iter()
+			.find(|a| a.uuid == "opendeck.toggleaction")
+			.expect("动作库应该列出 Toggle Action");
+		assert_eq!(multi.states[0].text, "Multi Action");
+		assert_eq!(toggle.states[0].text, "Toggle Action");
+		assert!(multi.visible_in_action_list && toggle.visible_in_action_list);
 	}
 }
