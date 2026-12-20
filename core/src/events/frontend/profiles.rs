@@ -55,10 +55,10 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 			.chain(&mut old_profile.sliders.iter().flatten())
 			.chain(&mut old_profile.infobars.iter().flatten())
 		{
-			if !matches!(instance.action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
+			if !crate::multi_action::is_container(&instance.action.uuid) {
 				let _ = crate::events::outbound::will_appear::will_disappear(instance, false).await;
 			} else {
-				for child in instance.children.as_ref().unwrap() {
+				for child in instance.children.iter().flatten() {
 					let _ = crate::events::outbound::will_appear::will_disappear(child, false).await;
 				}
 			}
@@ -93,7 +93,7 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 		.chain(&mut new_profile.sliders.iter().flatten())
 		.chain(&mut new_profile.infobars.iter().flatten())
 	{
-		if !matches!(instance.action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
+		if !crate::multi_action::is_container(&instance.action.uuid) {
 			// 失败必须记下来：插件进程不在时 willAppear 会静默失败，
 			// 那一格就永远黑着，用户只会看到「切页后某些键不刷新」。
 			if let Err(error) = crate::events::outbound::will_appear::will_appear(instance).await {
@@ -105,7 +105,7 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 				);
 			}
 		} else {
-			for child in instance.children.as_ref().unwrap() {
+			for child in instance.children.iter().flatten() {
 				let _ = crate::events::outbound::will_appear::will_appear(child).await;
 			}
 		}

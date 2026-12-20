@@ -378,7 +378,7 @@ pub struct Context {
 }
 
 /// Information about the slot and index an instance is located in.
-#[derive(Clone, PartialEq, Eq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr)]
 pub struct ActionContext {
 	pub device: String,
 	pub profile: String,
@@ -444,6 +444,29 @@ impl From<&ActionContext> for Context {
 	}
 }
 
+/// 官方 Multi Action 子里单个动作的两个延迟（毫秒）。
+///
+/// 官方字段名是 `MultiActionDelays` 里的 `Delay1` / `Delay2`：
+/// `Delay1` = Virtual Key Press（按下到松开的等待），
+/// `Delay2` = Next Action（动作结束到下一个动作开始）。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildDelay {
+	#[serde(default = "default_delay_ms", rename = "Delay1", alias = "VirtualKeyPress", alias = "press_ms")]
+	pub press_ms: u64,
+	#[serde(default = "default_delay_ms", rename = "Delay2", alias = "NextAction", alias = "next_ms")]
+	pub next_ms: u64,
+}
+
+fn default_delay_ms() -> u64 {
+	100
+}
+
+impl Default for ChildDelay {
+	fn default() -> Self {
+		Self { press_ms: 100, next_ms: 100 }
+	}
+}
+
 /// An instance of an action.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ActionInstance {
@@ -453,7 +476,26 @@ pub struct ActionInstance {
 	pub current_state: u16,
 	pub settings: serde_json::Value,
 	pub children: Option<Vec<ActionInstance>>,
+	/// Multi Action 子动作的 `OverrideState`。`None` 在官方语义里等同状态 0。
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "OverrideState")]
+	pub override_state: Option<u16>,
+	/// 父动作上的双延迟数组（与 `children` 一一对应）。默认值不落盘。
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "MultiActionDelays")]
+	pub multi_action_delays: Option<Vec<ChildDelay>>,
+	/// Multi Action Switch 的槽位：0 = primary，1 = secondary。
+	#[serde(default, skip_serializing_if = "is_zero_u8")]
+	pub sequence: u8,
 }
+
+fn is_zero_u8(value: &u8) -> bool {
+	*value == 0
+}
+
+pub const MULTI_ACTION_UUID: &str = "opendeck.multiaction";
+pub const MULTI_ACTION_SWITCH_UUID: &str = "opendeck.multiaction_switch";
+pub const RANDOM_ACTION_UUID: &str = "opendeck.randomaction";
+pub const TOGGLE_ACTION_UUID: &str = "opendeck.toggleaction";
+pub const DELAY_ACTION_UUID: &str = "com.elgato.streamdeck.multiactions.delay";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -490,14 +532,43 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 				.unwrap(),
 				serde_json::from_value(serde_json::json!(
 					{
-						"name": "Toggle Action",
+						"name": "Multi Action Switch",
 						"icon": "opendeck/toggle-action.png",
 						"plugin": "opendeck",
-						"uuid": "opendeck.toggleaction",
-						"tooltip": "Cycle through multiple actions",
+						"uuid": "opendeck.multiaction_switch",
+						"tooltip": "Run one of two Multi Action sequences, alternating on each press",
 						"controllers": [ "Keypad" ],
-						"states": [ { "image": "opendeck/toggle-action.png", "text": "Toggle Action", "show": true } ],
+						"states": [
+							{ "image": "opendeck/toggle-action.png", "text": "Multi Action Switch", "show": true },
+							{ "image": "opendeck/toggle-action.png", "text": "Multi Action Switch", "show": true }
+						],
 						"supported_in_multi_actions": false
+					}
+				))
+				.unwrap(),
+				serde_json::from_value(serde_json::json!(
+					{
+						"name": "Random Action",
+						"icon": "opendeck/multi-action.png",
+						"plugin": "opendeck",
+						"uuid": "opendeck.randomaction",
+						"tooltip": "Run one random child action",
+						"controllers": [ "Keypad" ],
+						"states": [ { "image": "opendeck/multi-action.png", "text": "Random Action", "show": true } ],
+						"supported_in_multi_actions": false
+					}
+				))
+				.unwrap(),
+				serde_json::from_value(serde_json::json!(
+					{
+						"name": "Delay",
+						"icon": "",
+						"plugin": "com.elgato.streamdeck.multiactions",
+						"uuid": "com.elgato.streamdeck.multiactions.delay",
+						"tooltip": "Wait inside a Multi Action (milliseconds)",
+						"controllers": [ "Keypad" ],
+						"states": [ { "image": "", "text": "Delay", "show": true } ],
+						"supported_in_multi_actions": true
 					}
 				))
 				.unwrap(),
@@ -560,7 +631,7 @@ mod tests {
 	}
 
 	#[test]
-	fn multi_and_toggle_actions_are_listed_with_titles() {
+	fn multi_action_family_actions_are_listed_with_official_names() {
 		let categories = futures::executor::block_on(CATEGORIES.read());
 		let actions = &categories
 			.get(PRODUCT_NAME)
@@ -570,12 +641,22 @@ mod tests {
 			.iter()
 			.find(|a| a.uuid == "opendeck.multiaction")
 			.expect("动作库应该列出 Multi Action");
-		let toggle = actions
+		let switch = actions
 			.iter()
-			.find(|a| a.uuid == "opendeck.toggleaction")
-			.expect("动作库应该列出 Toggle Action");
+			.find(|a| a.uuid == "opendeck.multiaction_switch")
+			.expect("动作库应该列出 Multi Action Switch");
+		let random = actions
+			.iter()
+			.find(|a| a.uuid == "opendeck.randomaction")
+			.expect("动作库应该列出 Random Action");
 		assert_eq!(multi.states[0].text, "Multi Action");
-		assert_eq!(toggle.states[0].text, "Toggle Action");
-		assert!(multi.visible_in_action_list && toggle.visible_in_action_list);
+		assert_eq!(switch.states[0].text, "Multi Action Switch");
+		assert_eq!(switch.states.len(), 2);
+		assert_eq!(random.states[0].text, "Random Action");
+		assert!(
+			!actions.iter().any(|a| a.name == "Toggle Action"),
+			"官方没有独立的 Toggle Action；旧 opendeck.toggleaction 仅作为旧数据兼容保留"
+		);
+		assert!(multi.visible_in_action_list && switch.visible_in_action_list && random.visible_in_action_list);
 	}
 }

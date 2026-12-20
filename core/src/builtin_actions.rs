@@ -30,6 +30,11 @@ pub fn handles(uuid: &str) -> bool {
 	uuid.starts_with("com.elgato.streamdeck.")
 }
 
+/// 这个动作在官方语义里是否只能作为 Multi Action 的子动作。
+pub fn is_multi_action_only(uuid: &str) -> bool {
+	uuid == crate::shared::DELAY_ACTION_UUID
+}
+
 /// 执行一个内置动作。
 ///
 /// 返回 `Ok(false)` 表示这个 UUID 不在支持范围内（调用方可以继续兜底）。
@@ -67,8 +72,8 @@ pub async fn execute(instance: &crate::shared::ActionInstance) -> anyhow::Result
 			Ok(true)
 		}
 		"com.elgato.streamdeck.multiactions.delay" => {
-			// 宏里的「等待」步骤。`delay` 是毫秒。
-			let ms = settings.get("delay").and_then(|v| v.as_u64()).unwrap_or(0);
+			// 宏里的独立等待步骤。官方 schema 用小写 `delay`，旧数据里也有 `Delay`。
+			let ms = delay_child_ms(settings);
 			if ms > 0 {
 				tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 			}
@@ -234,18 +239,68 @@ fn vk_to_key(vk: u16) -> Option<enigo::Key> {
 
 // ─────────────────────────── 文本 ───────────────────────────
 
-fn text(settings: &serde_json::Value) -> anyhow::Result<()> {
-	use enigo::{Enigo, Keyboard, Settings};
+fn delay_child_ms(settings: &serde_json::Value) -> u64 {
+	settings
+		.get("delay")
+		.or_else(|| settings.get("Delay"))
+		.and_then(|value| value.as_u64())
+		.unwrap_or(0)
+}
 
-	let Some(s) = settings.get("text").and_then(|v| v.as_str()) else {
-		return Ok(());
+/// 官方 Text 动作字段，兼容旧版 `pastedText` / `isTypingMode` / `isSendingEnter`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextSettings {
+	text: String,
+	/// true = 逐字输入；false = 剪贴板粘贴（官方 `typing_mode`）。
+	typing_mode: bool,
+	send_enter: bool,
+}
+
+fn parse_text_settings(settings: &serde_json::Value) -> TextSettings {
+	let string = settings
+		.get("text")
+		.or_else(|| settings.get("pastedText"))
+		.and_then(|value| value.as_str())
+		.unwrap_or_default()
+		.to_owned();
+	let boolean = |keys: &[&str], default: bool| {
+		keys.iter()
+			.find_map(|key| settings.get(*key).and_then(|value| value.as_bool()))
+			.unwrap_or(default)
 	};
-	if s.is_empty() {
+	TextSettings {
+		text: string,
+		typing_mode: boolean(&["typing_mode", "isTypingMode"], true),
+		send_enter: boolean(&["send_enter", "isSendingEnter"], false),
+	}
+}
+
+fn text(settings: &serde_json::Value) -> anyhow::Result<()> {
+	use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+	let parsed = parse_text_settings(settings);
+	if parsed.text.is_empty() && !parsed.send_enter {
 		return Ok(());
 	}
 
 	let mut enigo = Enigo::new(&Settings::default())?;
-	enigo.text(s)?;
+	if !parsed.text.is_empty() {
+		if parsed.typing_mode {
+			enigo.text(&parsed.text)?;
+		} else {
+			// 剪贴板粘贴：中文、换行和 emoji 原样进入目标程序，不经过输入法候选。
+			let mut clipboard = arboard::Clipboard::new()?;
+			clipboard.set_text(parsed.text.clone())?;
+			enigo.key(Key::Control, Direction::Press)?;
+			let paste = enigo.key(Key::Unicode('v'), Direction::Click);
+			let release = enigo.key(Key::Control, Direction::Release);
+			paste?;
+			release?;
+		}
+	}
+	if parsed.send_enter {
+		enigo.key(Key::Return, Direction::Click)?;
+	}
 	Ok(())
 }
 
@@ -622,6 +677,45 @@ mod tests {
 			resolve_open_app_path_with(&settings, &exists, &resolve).as_deref(),
 			Some(r"C:\Gone\App.exe")
 		);
+	}
+
+	#[test]
+	fn text_settings_reads_official_fields() {
+		let parsed = parse_text_settings(&serde_json::json!({
+			"text": "第一行\n第二行",
+			"typing_mode": false,
+			"send_enter": true
+		}));
+		assert_eq!(parsed.text, "第一行\n第二行");
+		assert!(!parsed.typing_mode, "typing_mode=false selects clipboard paste");
+		assert!(parsed.send_enter);
+	}
+
+	#[test]
+	fn text_settings_reads_legacy_fields() {
+		let parsed = parse_text_settings(&serde_json::json!({
+			"pastedText": "legacy text",
+			"isTypingMode": false,
+			"isSendingEnter": true
+		}));
+		assert_eq!(parsed.text, "legacy text");
+		assert!(!parsed.typing_mode);
+		assert!(parsed.send_enter);
+	}
+
+	#[test]
+	fn text_settings_default_to_typing_without_enter() {
+		let parsed = parse_text_settings(&serde_json::json!({ "text": "hello" }));
+		assert_eq!(parsed.text, "hello");
+		assert!(parsed.typing_mode);
+		assert!(!parsed.send_enter);
+	}
+
+	#[test]
+	fn delay_child_accepts_lowercase_and_pascal_case_delay() {
+		assert_eq!(delay_child_ms(&serde_json::json!({ "delay": 3000 })), 3000);
+		assert_eq!(delay_child_ms(&serde_json::json!({ "Delay": 1500 })), 1500);
+		assert_eq!(delay_child_ms(&serde_json::json!({})), 0);
 	}
 
 	#[cfg(windows)]

@@ -1,6 +1,6 @@
 [package]
 name = "leandeck-core"
-version = "1.0.4"
+version = "1.0.5"
 description = "LeanDeck core: Stream Deck device control, plugin hosting, profiles"
 authors = ["Team Blackshade"]
 license = "GPL-3.0-or-later"
@@ -48,6 +48,7 @@ psp = { git = "https://github.com/pewsheen/psp", rev = "d2936425122e26822a2c126e
 
 # 内置动作：热键模拟 / 打开网址 / 启动程序
 enigo = { version = "0.5", default-features = false }
+arboard = "3.7"
 
 # 键面渲染：文字光栅化（零 webview，纯 Rust）
 ab_glyph = "0.2"

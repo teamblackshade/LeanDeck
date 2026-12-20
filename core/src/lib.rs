@@ -36,6 +36,7 @@ pub mod glyphs;
 pub mod image_source;
 pub mod key_render;
 pub mod migrate;
+pub mod multi_action;
 pub mod render;
 pub mod renderer;
 pub mod plugin;

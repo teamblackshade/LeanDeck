@@ -11,6 +11,89 @@ use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::shared::{Action, ActionContext, ActionState};
+
+	fn instance(controller: &str, property_inspector: &str) -> ActionInstance {
+		let action = Action {
+			name: "Weather".to_owned(),
+			uuid: "com.test.weather".to_owned(),
+			plugin: "com.test".to_owned(),
+			tooltip: String::new(),
+			icon: String::new(),
+			disable_automatic_states: false,
+			visible_in_action_list: true,
+			supported_in_multi_actions: true,
+			property_inspector: property_inspector.to_owned(),
+			controllers: vec!["Keypad".to_owned()],
+			encoder: None,
+			states: vec![ActionState::default()],
+		};
+		ActionInstance {
+			action,
+			context: ActionContext {
+				device: "sd-test".to_owned(),
+				profile: "P".to_owned(),
+				controller: controller.to_owned(),
+				position: 0,
+				index: 0,
+			},
+			states: vec![ActionState::default()],
+			current_state: 0,
+			settings: serde_json::json!({}),
+			children: None,
+			override_state: None,
+			multi_action_delays: None,
+			sequence: 0,
+		}
+	}
+
+	#[test]
+	fn hydrate_fills_missing_property_inspector_and_controller() {
+		let mut loaded = instance("Encoder", "");
+		let mut template = instance("Keypad", "/plugins/com.test/pi.html");
+		template.action.uuid.clone_from(&loaded.action.uuid);
+		template.action.plugin.clone_from(&loaded.action.plugin);
+		hydrate_manifest_defaults(&mut loaded, &[&template.action]);
+		assert_eq!(loaded.action.property_inspector, "/plugins/com.test/pi.html");
+		assert!(loaded.action.controllers.iter().any(|c| c == "Encoder"));
+	}
+
+	#[test]
+	fn hydrate_keeps_explicit_override() {
+		let mut loaded = instance("Keypad", "/custom/pi.html");
+		let template = instance("Keypad", "/plugins/com.test/pi.html");
+		hydrate_manifest_defaults(&mut loaded, &[&template.action]);
+		assert_eq!(loaded.action.property_inspector, "/custom/pi.html");
+	}
+}
+
+/// 旧 profile 里存的 `action` 是创建时的快照；插件升级后新增的
+/// `PropertyInspectorPath` 或 `Encoder` 布局不会自动出现在旧动作上。
+/// 加载时从当前插件清单补齐空字段，避免旧键的 Property Inspector 打不开。
+fn hydrate_manifest_defaults(instance: &mut ActionInstance, actions: &[&crate::shared::Action]) {
+	if let Some(template) = actions.iter().find(|action| action.uuid == instance.action.uuid) {
+		if instance.action.property_inspector.is_empty() {
+			instance.action.property_inspector = template.property_inspector.clone();
+		}
+		if instance.action.encoder.is_none() {
+			instance.action.encoder = template.encoder.clone();
+		}
+	}
+	// 迁移来的动作清单快照只写了 Keypad；按实际槽位补上控制器。
+	let controller = &instance.context.controller;
+	if !instance.action.controllers.iter().any(|item| item == controller) {
+		instance.action.controllers.push(controller.clone());
+	}
+	if let Some(children) = &mut instance.children {
+		for child in children {
+			hydrate_manifest_defaults(child, actions);
+		}
+	}
+}
+
 pub struct ProfileStores {
 	stores: HashMap<String, Store<Profile>>,
 }
@@ -77,8 +160,11 @@ impl ProfileStores {
 				if let Some(instance) = slot {
 					if !keep_instance(instance) {
 						*slot = None;
-					} else if let Some(children) = &mut instance.children {
-						children.retain_mut(|child| keep_instance(child));
+					} else {
+						if let Some(children) = &mut instance.children {
+							children.retain_mut(|child| keep_instance(child));
+						}
+						hydrate_manifest_defaults(instance, &actions);
 					}
 				}
 			}

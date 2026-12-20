@@ -16,11 +16,19 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 	let slot = get_slot_mut(&context, &mut locks).await?;
 
 	if let Some(parent) = slot {
-		let Some(children) = &mut parent.children else { return Ok(None) };
-		let index = match children.last() {
-			None => 1,
-			Some(instance) => instance.context.index + 1,
+		let Some(_) = &parent.children else { return Ok(None) };
+		// 官方限制：容器不能嵌套；非 legacy Toggle 还要求动作声明 SupportedInMultiActions。
+		if crate::multi_action::is_container(&action.uuid)
+			|| (parent.action.uuid != crate::shared::TOGGLE_ACTION_UUID && !action.supported_in_multi_actions)
+		{
+			return Ok(None);
+		}
+		let sequence = match crate::multi_action::container_kind(&parent.action.uuid) {
+			Some(crate::multi_action::ContainerKind::Switch) => (parent.current_state % 2) as u8,
+			_ => 0,
 		};
+		let children = parent.children.as_mut().unwrap();
+		let index = (children.len() + 1) as u16;
 
 		let instance = ActionInstance {
 			action: action.clone(),
@@ -29,10 +37,13 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 			current_state: 0,
 			settings: serde_json::Value::Object(serde_json::Map::new()),
 			children: None,
+			override_state: None,
+			multi_action_delays: None,
+			sequence,
 		};
 		children.push(instance.clone());
 
-		if parent.action.uuid == "opendeck.toggleaction" && parent.states.len() < children.len() {
+		if parent.action.uuid == crate::shared::TOGGLE_ACTION_UUID && parent.states.len() < children.len() {
 			parent.states.push(crate::shared::ActionState {
 				image: "opendeck/toggle-action.png".to_owned(),
 				..Default::default()
@@ -57,11 +68,16 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 			states: action.states.clone(),
 			current_state: 0,
 			settings: serde_json::Value::Object(serde_json::Map::new()),
-			children: if matches!(action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
-				Some(vec![])
-			} else {
-				None
+			children: {
+				if crate::multi_action::is_container(&action.uuid) {
+					Some(vec![])
+				} else {
+					None
+				}
 			},
+			override_state: None,
+			multi_action_delays: None,
+			sequence: 0,
 		};
 
 		*slot = Some(instance.clone());
@@ -183,12 +199,24 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 		let _ = remove_dir_all(instance_images_dir(&instance.context)).await;
 		*slot = None;
 	} else {
-		let children = instance.children.as_mut().unwrap();
+		let Some(children) = instance.children.as_mut() else {
+			return Ok(());
+		};
 		for (index, child) in children.iter().enumerate() {
 			if child.context == context {
 				let _ = crate::events::outbound::will_appear::will_disappear(child, true).await;
 				let _ = remove_dir_all(instance_images_dir(&child.context)).await;
 				children.remove(index);
+
+				// 双延迟与子动作一一对应，删子动作时同步删掉对应延迟。
+				if let Some(delays) = instance.multi_action_delays.as_mut()
+					&& index < delays.len()
+				{
+					delays.remove(index);
+					if delays.is_empty() {
+						instance.multi_action_delays = None;
+					}
+				}
 
 				if instance.action.uuid == "opendeck.multiaction"
 					&& let Some(settings) = instance.settings.as_object_mut()
@@ -206,7 +234,7 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 				break;
 			}
 		}
-		if instance.action.uuid == "opendeck.toggleaction" {
+		if instance.action.uuid == crate::shared::TOGGLE_ACTION_UUID {
 			if instance.current_state as usize >= children.len() {
 				instance.current_state = if children.is_empty() { 0 } else { children.len() as u16 - 1 };
 			}
@@ -218,6 +246,11 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 	}
 
 	save_profile_now(&context.device, &mut locks).await?;
+	drop(locks);
+
+	// 删除/清空后立刻重绘当前 profile，否则设备上还会留着旧图，
+	// 直到切页或其他事件碰巧刷新。
+	crate::renderer::render_profile(&context.device).await.ok();
 
 	Ok(())
 }
@@ -241,7 +274,14 @@ pub async fn move_child(parent_context: ActionContext, from: usize, to: usize) -
 	children.insert(to, child);
 	renumber_children(children);
 
-	// delays[i] 是「第 i 个子动作之后」的等待时间，跟着子动作一起移动。
+	// delays[i] 跟着子动作一起移动（新双延迟与旧 settings.delays 都处理）。
+	if let Some(delays) = parent.multi_action_delays.as_mut()
+		&& from < delays.len()
+		&& to < delays.len()
+	{
+		let delay = delays.remove(from);
+		delays.insert(to, delay);
+	}
 	if parent.action.uuid == "opendeck.multiaction"
 		&& let Some(delays) = parent
 			.settings
@@ -303,35 +343,72 @@ pub async fn set_state(context: ActionContext, index: u16, state: ActionState) -
 	let reference = get_instance_mut(&context, &mut locks).await?.unwrap();
 	reference.states[index as usize] = state;
 	let clone = reference.clone();
+	let target = render_target_for(&clone, &mut locks).await;
 	save_profile_now(&context.device, &mut locks).await?;
+	drop(locks);
 	crate::events::outbound::states::title_parameters_did_change(&clone, index).await?;
+	if let Some(target) = target {
+		crate::renderer::render_key(&target).await;
+	}
 	Ok(())
 }
+
+/// 子动作改设置/外观时不能直接把子动作画到父键上；目标应是父容器。
+async fn render_target_for(instance: &ActionInstance, locks: &mut LocksMut<'_>) -> Option<ActionInstance> {
+	if instance.context.index == 0 {
+		Some(instance.clone())
+	} else {
+		let parent_context = ActionContext {
+			index: 0,
+			..instance.context.clone()
+		};
+		get_instance_mut(&parent_context, locks).await.ok().flatten().cloned()
+	}
+}
+/// 旧单值延迟 API 兼容：只更新 Next Action，Virtual Key Press 保持 100ms。
 pub async fn set_child_delay(parent_context: ActionContext, index: usize, delay_ms: u64) -> Result<serde_json::Value, Error> {
+	set_child_delays(
+		parent_context,
+		index,
+		crate::shared::ChildDelay {
+			press_ms: 100,
+			next_ms: delay_ms.max(1),
+		},
+	)
+	.await
+}
+
+/// 写官方双延迟：`press_ms`=Virtual Key Press，`next_ms`=Next Action。
+pub async fn set_child_delays(parent_context: ActionContext, index: usize, delay: crate::shared::ChildDelay) -> Result<serde_json::Value, Error> {
 	let mut locks = acquire_locks_mut().await;
 	let Some(parent) = get_instance_mut(&parent_context, &mut locks).await? else {
 		return Ok(serde_json::Value::Null);
 	};
-
-	let delays = parent.settings.get_mut("delays").and_then(|v| v.as_array_mut());
-	if let Some(arr) = delays {
-		if arr.len() <= index {
-			arr.resize(index + 1, serde_json::json!(100));
-		}
-		arr[index] = serde_json::json!(delay_ms);
-	} else {
-		if !parent.settings.is_object() {
-			parent.settings = serde_json::Value::Object(serde_json::Map::new());
-		}
-		let map = parent.settings.as_object_mut().unwrap();
-		let mut arr = vec![serde_json::json!(100); index + 1];
-		arr[index] = serde_json::json!(delay_ms);
-		map.insert("delays".to_string(), serde_json::Value::Array(arr));
+	let child_count = parent.children.as_ref().map_or(index + 1, Vec::len).max(index + 1);
+	let delays = parent.multi_action_delays.get_or_insert_with(|| vec![crate::shared::ChildDelay::default(); child_count]);
+	if delays.len() < child_count {
+		delays.resize(child_count, crate::shared::ChildDelay::default());
 	}
+	delays[index] = crate::shared::ChildDelay {
+		press_ms: delay.press_ms.clamp(1, 600_000),
+		next_ms: delay.next_ms.clamp(1, 600_000),
+	};
 	let parent_settings = parent.settings.clone();
-
 	save_profile_now(&parent_context.device, &mut locks).await?;
 	Ok(parent_settings)
+}
+
+/// 设置 Multi Action 子动作的覆盖状态。`None` 表示省略（官方等同 state 0）。
+pub async fn set_child_override_state(child_context: ActionContext, override_state: Option<u16>) -> Result<(), Error> {
+	let mut locks = acquire_locks_mut().await;
+	let Some(child) = get_instance_mut(&child_context, &mut locks).await? else {
+		return Err(Error::new(format!("action instance {child_context} not found")));
+	};
+	let max = child.states.len().saturating_sub(1).min(1) as u16;
+	child.override_state = override_state.map(|state| state.min(max));
+	let device = child_context.device.clone();
+	save_profile_now(&device, &mut locks).await?;
+	Ok(())
 }
 pub async fn update_image(context: Context, image: Option<String>) {
 	if Some(&context.profile) != crate::store::profiles::DEVICE_STORES.write().await.get_selected_profile(&context.device).ok().as_ref() {
@@ -389,7 +466,7 @@ enum SettingsUpdateTarget {
 }
 
 fn rendered_by_host(uuid: &str) -> bool {
-	crate::builtin_actions::handles(uuid) || matches!(uuid, "opendeck.multiaction" | "opendeck.toggleaction")
+	crate::builtin_actions::handles(uuid) || crate::multi_action::is_container(uuid)
 }
 
 fn settings_update_target(uuid: &str) -> SettingsUpdateTarget {
@@ -406,13 +483,19 @@ pub async fn set_instance_settings(context: ActionContext, settings: serde_json:
 	if let Some(instance) = get_instance_mut(&context, &mut locks).await? {
 		instance.settings = settings;
 		let clone = instance.clone();
+		// 子动作修改时重绘父容器，不能把子动作自己的键面盖到父键上。
+		let target = render_target_for(&clone, &mut locks).await;
 		mark_profile_stale(&context.device, &mut locks).await?;
 		// 立即落盘：插件推来的标题/图片也要在重启后保留，
 		// 不能只靠退出时的 flush（崩溃或强杀就丢了）。
 		let _ = save_profile_now(&context.device, &mut locks).await;
 		drop(locks);
 		match settings_update_target(&clone.action.uuid) {
-			SettingsUpdateTarget::RepaintBuiltin => crate::renderer::render_key(&clone).await,
+			SettingsUpdateTarget::RepaintBuiltin => {
+				if let Some(target) = target {
+					crate::renderer::render_key(&target).await;
+				}
+			}
 			SettingsUpdateTarget::NotifyPlugin => {
 				let _ = crate::events::outbound::settings::did_receive_settings(&clone, false).await;
 			}
@@ -439,11 +522,14 @@ pub async fn set_instance_states(
 			}
 		}
 		let clone = instance.clone();
+		let target = render_target_for(&clone, &mut locks).await;
 		mark_profile_stale(&context.device, &mut locks).await?;
 		let _ = save_profile_now(&context.device, &mut locks).await;
 		drop(locks);
 		if rendered_by_host(&clone.action.uuid) {
-			crate::renderer::render_key(&clone).await;
+			if let Some(target) = target {
+				crate::renderer::render_key(&target).await;
+			}
 		} else {
 			let _ = crate::events::outbound::states::title_parameters_did_change(
 				&clone,
@@ -474,12 +560,18 @@ pub async fn set_instance_state_override(context: ActionContext, image_override:
 		}
 	}
 	let clone = instance.clone();
+	let target = render_target_for(&clone, &mut locks).await;
 
 	mark_profile_stale(&context.device, &mut locks).await?;
+	let _ = save_profile_now(&context.device, &mut locks).await;
 	drop(locks);
 
 	let _ = crate::events::outbound::states::title_parameters_did_change(&clone, index as u16).await;
-	let _ = update_image(Context::from(&context), None).await;
+	if rendered_by_host(&clone.action.uuid)
+		&& let Some(target) = target
+	{
+		crate::renderer::render_key(&target).await;
+	}
 	Ok(())
 }
 

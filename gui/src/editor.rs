@@ -237,16 +237,37 @@ impl ActionEditor {
         }
     }
 
-    /// 官方属性面板最常用的两项：按键标题覆盖 / 是否显示标题 / 背景色。
+    /// 官方属性面板常用的外观项：状态选择、标题、图标覆盖、颜色、对齐、字号、缩放、背景色。
     ///
-    /// 直接改 `instance.states[current_state]`，Apply 时由
-    /// `set_instance_states` 写回 profile 并重绘键面。
+    /// 直接改 `instance.states[index]`，Apply 时由 `set_instance_states` 写回并重绘。
     fn appearance_ui(&mut self, ui: &mut egui::Ui) {
-        let index = self.instance.current_state as usize;
+        let state_count = self.instance.states.len();
+        if state_count == 0 {
+            return;
+        }
+        let mut changed = false;
+        if state_count > 1 {
+            let mut current = (self.instance.current_state as usize).min(state_count - 1);
+            ui.horizontal(|ui| {
+                ui.label("编辑状态");
+                egui::ComboBox::from_id_salt("action_state_select")
+                    .selected_text(format!("状态 {}", current + 1))
+                    .show_ui(ui, |ui| {
+                        for index in 0..state_count {
+                            ui.selectable_value(&mut current, index, format!("状态 {}", index + 1));
+                        }
+                    });
+                ui.label(egui::RichText::new("两态动作可分别设置图标与标题").small().weak());
+            });
+            if current != self.instance.current_state as usize {
+                self.instance.current_state = current as u16;
+                self.dirty = true;
+            }
+        }
+        let index = (self.instance.current_state as usize).min(state_count - 1);
         let Some(state) = self.instance.states.get_mut(index) else {
             return;
         };
-        let mut changed = false;
         egui::Grid::new("action_appearance_grid")
             .num_columns(2)
             .spacing([8.0, 6.0])
@@ -277,6 +298,60 @@ impl ActionEditor {
                 }
                 ui.end_row();
 
+                ui.label("文字颜色");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.colour)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("#FFFFFF"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label("标题对齐");
+                let mut alignment = state.alignment.to_lowercase();
+                egui::ComboBox::from_id_salt("action_title_alignment")
+                    .selected_text(match alignment.as_str() {
+                        "top" => "顶部",
+                        "bottom" => "底部",
+                        _ => "居中",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut alignment, "top".to_owned(), "顶部").changed()
+                            || ui.selectable_value(&mut alignment, "middle".to_owned(), "居中").changed()
+                            || ui.selectable_value(&mut alignment, "bottom".to_owned(), "底部").changed()
+                        {
+                            state.alignment = alignment.clone();
+                            changed = true;
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("字号");
+                let mut size = state.size.0;
+                if ui
+                    .add(egui::DragValue::new(&mut size).range(6..=96).suffix(" px"))
+                    .changed()
+                {
+                    state.size = leandeck_core::shared::FontSize(size);
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label("图标缩放");
+                let mut scale = state.image_scale.max(10).min(200);
+                if ui
+                    .add(egui::DragValue::new(&mut scale).range(10..=200).suffix(" %"))
+                    .changed()
+                {
+                    state.image_scale = scale;
+                    changed = true;
+                }
+                ui.end_row();
+
                 ui.label("背景色");
                 let hint = if state.background_colour.is_empty() || state.background_colour == "#000000" {
                     "空或 #000000 表示默认深灰".to_owned()
@@ -295,6 +370,28 @@ impl ActionEditor {
                     state.background_colour = colour.trim().to_owned();
                     changed = true;
                 }
+                ui.end_row();
+
+                ui.label("图标覆盖");
+                ui.horizontal(|ui| {
+                    let current = state
+                        .image_override
+                        .as_deref()
+                        .and_then(|path| std::path::Path::new(path).file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "使用动作默认图标".to_owned());
+                    ui.label(egui::RichText::new(current).small());
+                    if ui.small_button("选择文件…").clicked()
+                        && let Some(path) = leandeck_core::ui_sink::ui().pick_file("选择按键图标（PNG / JPEG / GIF / BMP）")
+                    {
+                        state.image_override = Some(path.to_string_lossy().into_owned());
+                        changed = true;
+                    }
+                    if state.image_override.is_some() && ui.small_button("清除").clicked() {
+                        state.image_override = None;
+                        changed = true;
+                    }
+                });
                 ui.end_row();
             });
         if changed {

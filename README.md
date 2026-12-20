@@ -19,7 +19,13 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
   - The star toggle marks the selected page as a favorite for the current session. The page switcher sits below the key grid.
 - **Right panel**: The right panel has two tabs, Keys and Plugins. The Keys tab shows the action library, and the Plugins tab shows plugin management. Drag an action from the Keys tab to a key. You can also select a key and click an action. LeanDeck asks for confirmation before it replaces another action.
 - **Action editor**: When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it. Open Application has fields for the app path, arguments, foreground behavior, and long-press behavior. Open Application follows the Start Menu shortcut when an app changes its executable name.
-- **Key grid actions**: Right-click a key with an action to edit, copy, or delete it. Right-click an empty key to paste a copied action. Press Delete to remove the selected action. Use `Ctrl+C` and `Ctrl+V` to copy and paste an action. Press F2 to edit the selected key. Double-click a key to test it. Drag a key with an action to an empty key to move it.
+- **Key appearance**: Select a key, then set the title, title color, title alignment, font size, background color, and icon scale. You can select a custom icon file or clear the override. Two-state actions have a state selector. LeanDeck saves these values to the profile and redraws the key.
+- **Multi Action family**: LeanDeck has Multi Action, Multi Action Switch, Random Action, and Delay. The child list supports add, delete, and up or down movement. Each child has two delays: Virtual Key Press and Next Action. A child with two states has an output state selector. Multi Actions do not change the saved state of a child. Multi Action Switch alternates between the primary and secondary sequences. Random Action runs one child at a time. Built-in child actions run directly.
+- **Encoders, touch strip, and info bar**: LeanDeck shows encoder and info bar slots below the key grid. These slots are for Stream Deck Plus, Plus XL, and Neo devices. Select a slot, then click an action to place it. You can also drag an action to the slot. You can copy, delete, or edit the action. Neo touch points have their own row. Drag a slot with an action to an empty slot to move it. Drag it to an occupied slot to swap the two actions.
+- **Plugin Property Inspector**: When the selected action changes, LeanDeck sends `propertyInspectorDidAppear` and `propertyInspectorDidDisappear` to the plugin. Use **Open plugin panel** in the action editor to open the plugin Property Inspector in the default browser. LeanDeck connects it to the plugin WebSocket with the standard Property Inspector protocol.
+- **Key grid actions**: Right-click a key with an action to edit, copy, create a copy, or delete it. Right-click an empty key to paste a copied action. Press Delete to remove the selected action. Use `Ctrl+C` and `Ctrl+V` to copy and paste an action. Press F2 to edit the selected action. Double-click a key to open its editor. LeanDeck does not run the action on a double-click. Drag a key with an action to an empty key to move it. Drag it to an occupied key to swap the two actions. Drag an action from the library to an occupied key to replace the action after confirmation.
+- **Backup and restore**: The Settings page can back up all profiles to a ZIP file and restore them. Restore asks for confirmation and restarts LeanDeck.
+- **Plugin files**: The Plugins tab can import Elgato plugins. It can also install a `.streamDeckPlugin` archive from a file. You can reload or remove a plugin.
 - **Autostart**: You can start LeanDeck automatically when you sign in to Windows. LeanDeck uses a shortcut in the Windows Startup folder.
 - **Tray behavior**: When you close the window, LeanDeck stays in the tray. While the window is hidden, LeanDeck trims the working sets of its process and its plugin processes.
 
@@ -37,7 +43,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.4-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.5-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Exit LeanDeck from the tray if it is open.
 3. Run the installer. It installs for the current user and does not need administrator rights.
 4. Start LeanDeck from the Start menu or the desktop shortcut.
@@ -60,10 +66,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.4 LeanDeck.nsi
+makensis /DVERSION=1.0.5 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.4-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.5-x64-setup.exe`.
 
 The workspace has two crates:
 

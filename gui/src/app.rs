@@ -58,6 +58,7 @@ enum RightTab {
 enum DragPayload {
     LibraryAction { uuid: String },
     Key { from: usize },
+    Aux { controller: String, from: usize },
 }
 
 /// 键格在当帧收到的交互结果。
@@ -211,6 +212,7 @@ fn key_interaction(resp: &egui::Response) -> KeyInteraction {
 /// 拖到已有动作的键上时，先确认再替换，避免误删原动作设置。
 #[derive(Debug, Clone)]
 struct PendingReplace {
+    controller: String,
     slot: usize,
     uuid: String,
     new_name: String,
@@ -223,7 +225,60 @@ enum ParentEditOp {
     Add(String),
     Remove(leandeck_core::shared::ActionContext),
     Move { from: usize, to: usize },
-    SetDelay { index: usize, ms: u64 },
+    SetDelays {
+        index: usize,
+        delay: leandeck_core::shared::ChildDelay,
+    },
+    SetOverride {
+        context: leandeck_core::shared::ActionContext,
+        state: u16,
+    },
+    SetDelayChild {
+        context: leandeck_core::shared::ActionContext,
+        ms: u64,
+    },
+}
+
+fn find_instance_recursive(instance: &ActionInstance, context: &leandeck_core::shared::ActionContext) -> Option<ActionInstance> {
+    if &instance.context == context {
+        return Some(instance.clone());
+    }
+    instance
+        .children
+        .iter()
+        .flatten()
+        .find_map(|child| find_instance_recursive(child, context))
+}
+
+fn find_instance_in_profile(profile: &Profile, context: &leandeck_core::shared::ActionContext) -> Option<ActionInstance> {
+    profile
+        .keys
+        .iter()
+        .chain(profile.sliders.iter())
+        .chain(profile.infobars.iter())
+        .flatten()
+        .find_map(|instance| find_instance_recursive(instance, context))
+}
+
+fn slot_instance<'a>(profile: &'a Profile, controller: &str, position: usize) -> Option<&'a ActionInstance> {
+    let slot = match controller {
+        "Encoder" => profile.sliders.get(position),
+        "Infobar" => profile.infobars.get(position),
+        _ => profile.keys.get(position),
+    };
+    slot.and_then(|item| item.as_ref())
+}
+
+fn controller_label(controller: &str) -> &'static str {
+    match controller {
+        "Encoder" => "旋钮",
+        "Infobar" => "信息条",
+        _ => "键位",
+    }
+}
+
+fn child_delay_display(parent: &ActionInstance, index: usize) -> leandeck_core::shared::ChildDelay {
+    leandeck_core::multi_action::child_delay(parent, index)
 }
 
 pub struct LeanDeckApp {
@@ -239,8 +294,12 @@ pub struct LeanDeckApp {
     profiles: Vec<String>,
     profile: Option<Profile>,
     selected_slot: Option<usize>,
+    /// 选中的旋钮 / 信息条（控制器名, 位置）。与 `selected_slot` 互斥。
+    selected_aux: Option<(String, usize)>,
     /// 复制按键动作时记录源位置，粘贴用 move_instance(retain=true)。
     clipboard: Option<leandeck_core::shared::Context>,
+    /// 已通知插件的 Property Inspector 上下文，按选择变化发 appear/disappear。
+    pi_session: leandeck_core::events::frontend::property_inspector::PropertyInspectorSession,
 
     /// 当前 profile 所在的「页组」顺序（同组内的兄弟页）。
     ///
@@ -325,7 +384,9 @@ impl LeanDeckApp {
             profiles: Vec::new(),
             profile: None,
             selected_slot: None,
+            selected_aux: None,
             clipboard: None,
+            pi_session: Default::default(),
             page_group: Vec::new(),
             categories: Vec::new(),
             action_filter: String::new(),
@@ -386,7 +447,8 @@ impl LeanDeckApp {
         if !still_there {
             self.selected_device = self.devices.first().map(|d| d.id.clone());
             self.selected_slot = None;
-            self.editor = None;
+            self.selected_aux = None;
+            self.close_editor();
         }
     }
 
@@ -489,7 +551,8 @@ impl LeanDeckApp {
         }) {
             Ok(()) => {
                 self.selected_slot = None;
-                self.editor = None;
+                self.selected_aux = None;
+                self.close_editor();
                 self.rename_buffer.clear();
                 self.renaming = false;
                 self.reload_profile();
@@ -642,7 +705,8 @@ impl LeanDeckApp {
                 .await
             });
             self.selected_slot = None;
-            self.editor = None;
+            self.selected_aux = None;
+            self.close_editor();
             self.renaming = false;
             self.rename_buffer.clear();
             if let Err(e) = switched {
@@ -854,7 +918,8 @@ impl LeanDeckApp {
                 if let Some(id) = picked_device {
                     self.selected_device = Some(id);
                     self.selected_slot = None;
-                    self.editor = None;
+                    self.selected_aux = None;
+                    self.close_editor();
                     self.reload_profiles();
                 }
 
@@ -1123,12 +1188,7 @@ impl LeanDeckApp {
                 let tall = self
                     .editor
                     .as_ref()
-                    .is_some_and(|e| {
-                        matches!(
-                            e.instance.action.uuid.as_str(),
-                            "opendeck.multiaction" | "opendeck.toggleaction"
-                        )
-                    });
+                    .is_some_and(|e| leandeck_core::multi_action::is_container(&e.instance.action.uuid));
                 let height = if tall { 420.0 } else { 240.0 };
                 egui::TopBottomPanel::bottom("selected_key")
                     .resizable(true)
@@ -1173,6 +1233,7 @@ impl LeanDeckApp {
 
         let cols = device.columns.max(1) as usize;
         let rows = device.rows.max(1) as usize;
+        let key_count = cols * rows;
 
         // 键格边长由「宽能放几个」和「高能放几行」共同决定，两者取小。
         //
@@ -1305,9 +1366,11 @@ impl LeanDeckApp {
             // 官方双击只打开编辑器，不触发动作——否则「退出应用」「删除」
             // 这类动作会被双击意外执行两次。
             self.selected_slot = Some(idx);
+            self.selected_aux = None;
             self.open_editor(idx);
         } else if let Some(idx) = clicked {
             self.selected_slot = Some(idx);
+            self.selected_aux = None;
             self.open_editor(idx);
         }
 
@@ -1425,7 +1488,7 @@ impl LeanDeckApp {
             if self.selected_slot.is_none() {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("选择要配置操作的按键。右键：编辑 / 复制 / 删除；拖动按键可换到空键；双击测试。")
+                        egui::RichText::new("选择要配置操作的按键或旋钮。右键：编辑 / 复制 / 删除；拖动按键可移动或交换；双击编辑。")
                             .small()
                             .weak(),
                     );
@@ -1433,32 +1496,352 @@ impl LeanDeckApp {
             }
         }
 
-        // 编码器 / 触摸条（如果有）
-        if device.encoders > 0 || device.touchpoints > 0 {
+        // 旋钮 / 信息条 / 触摸点（Plus、Neo 等设备）
+        let encoder_count = device.encoders as usize;
+        let infobar_count = device.infobars as usize;
+        let touch_count = device.touchpoints as usize;
+        if encoder_count > 0 || infobar_count > 0 || touch_count > 0 {
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("编码器 / 触摸条").small().weak());
-                if device.encoders > 0 {
-                    ui.label(egui::RichText::new(format!("{} 个旋钮", device.encoders)).small().weak());
+            ui.separator();
+            let can_paste = self.clipboard.is_some();
+
+            if encoder_count > 0 {
+                ui.label(egui::RichText::new("旋钮 / 触摸屏").small().strong());
+                let enc_w = ((ui.available_width() - 30.0) / encoder_count.min(4) as f32).clamp(96.0, 200.0);
+                let enc_h = (enc_w * 0.5).clamp(52.0, 100.0);
+                let mut enc_clicked: Option<usize> = None;
+                let mut enc_menu: Option<(usize, KeyMenuAction)> = None;
+                let mut enc_dropped: Option<(usize, DragPayload)> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for pos in 0..encoder_count {
+                        let slot = profile.sliders.get(pos).and_then(|s| s.as_ref());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(enc_w, enc_h),
+                            egui::Sense::CLICK | egui::Sense::DRAG,
+                        );
+                        let interaction = key_interaction(&resp);
+                        if slot.is_some() {
+                            resp.dnd_set_drag_payload(DragPayload::Aux {
+                                controller: "Encoder".to_owned(),
+                                from: pos,
+                            });
+                        }
+                        let selected = self
+                            .selected_aux
+                            .as_ref()
+                            .is_some_and(|(controller, position)| controller == "Encoder" && *position == pos);
+                        let bg = if interaction.drop_hover {
+                            egui::Color32::from_rgb(48, 88, 142)
+                        } else if selected {
+                            egui::Color32::from_rgb(56, 104, 172)
+                        } else {
+                            egui::Color32::from_rgb(34, 36, 43)
+                        };
+                        ui.painter().rect_filled(rect, 8.0, bg);
+                        if let Some(inst) = slot {
+                            if let Some(tex) = self.key_texture(&ctx, inst) {
+                                let size = tex.size_vec2();
+                                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                                let draw = egui::Rect::from_center_size(rect.center(), size * scale);
+                                ui.painter().image(
+                                    tex.id(),
+                                    draw,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("旋钮 {}", pos + 1),
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::from_rgb(90, 96, 110),
+                            );
+                        }
+                        if interaction.clicked {
+                            enc_clicked = Some(pos);
+                        }
+                        if let Some(payload) = interaction.drop_payload {
+                            enc_dropped = Some((pos, payload));
+                        }
+                        if let Some(inst) = slot {
+                            let resp = resp.on_hover_text(format!(
+                                "{}\n{}\n旋钮 {} · 右键：编辑 / 复制 / 删除",
+                                inst.action.name,
+                                inst.action.uuid,
+                                pos + 1
+                            ));
+                            if let Some(action) = key_context_menu(&resp, true, can_paste) {
+                                enc_menu = Some((pos, action));
+                            }
+                        } else if let Some(action) = key_context_menu(&resp, false, can_paste) {
+                            enc_menu = Some((pos, action));
+                        }
+                    }
+                });
+                if let Some((pos, payload)) = enc_dropped {
+                    match payload {
+                        DragPayload::LibraryAction { uuid } => {
+                            self.place_action_in_controller(&uuid, "Encoder", pos);
+                        }
+                        DragPayload::Aux { controller, from } if controller == "Encoder" => {
+                            self.move_aux_slot("Encoder", encoder_count, from, pos);
+                        }
+                        _ => {}
+                    }
                 }
-                if device.touchpoints > 0 {
-                    ui.label(egui::RichText::new(format!("{} 个触摸点", device.touchpoints)).small().weak());
+                if let Some((pos, action)) = enc_menu {
+                    self.handle_aux_menu("Encoder", encoder_count, pos, action);
                 }
-            });
+                if let Some(pos) = enc_clicked {
+                    self.selected_slot = None;
+                    self.selected_aux = Some(("Encoder".to_owned(), pos));
+                    if let Some(profile) = self.profile.clone()
+                        && let Some(inst) = profile.sliders.get(pos).and_then(|s| s.as_ref())
+                    {
+                        let context = inst.context.clone();
+                        self.open_editor_context(&context);
+                    } else {
+                        self.close_editor();
+                    }
+                }
+            }
+
+            if infobar_count > 0 {
+                ui.label(egui::RichText::new("信息条").small().strong());
+                let bar_w = ui.available_width().clamp(248.0, 620.0);
+                let mut bar_clicked: Option<usize> = None;
+                let mut bar_menu: Option<(usize, KeyMenuAction)> = None;
+                let mut bar_dropped: Option<(usize, DragPayload)> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for pos in 0..infobar_count {
+                        let slot = profile.infobars.get(pos).and_then(|s| s.as_ref());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(bar_w, 58.0),
+                            egui::Sense::CLICK | egui::Sense::DRAG,
+                        );
+                        let interaction = key_interaction(&resp);
+                        if slot.is_some() {
+                            resp.dnd_set_drag_payload(DragPayload::Aux {
+                                controller: "Infobar".to_owned(),
+                                from: pos,
+                            });
+                        }
+                        let selected = self
+                            .selected_aux
+                            .as_ref()
+                            .is_some_and(|(controller, position)| controller == "Infobar" && *position == pos);
+                        let bg = if interaction.drop_hover {
+                            egui::Color32::from_rgb(48, 88, 142)
+                        } else if selected {
+                            egui::Color32::from_rgb(56, 104, 172)
+                        } else {
+                            egui::Color32::from_rgb(34, 36, 43)
+                        };
+                        ui.painter().rect_filled(rect, 8.0, bg);
+                        if let Some(inst) = slot {
+                            if let Some(tex) = self.key_texture(&ctx, inst) {
+                                let size = tex.size_vec2();
+                                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                                let draw = egui::Rect::from_center_size(rect.center(), size * scale);
+                                ui.painter().image(
+                                    tex.id(),
+                                    draw,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("信息条 {}", pos + 1),
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::from_rgb(90, 96, 110),
+                            );
+                        }
+                        if interaction.clicked {
+                            bar_clicked = Some(pos);
+                        }
+                        if let Some(payload) = interaction.drop_payload {
+                            bar_dropped = Some((pos, payload));
+                        }
+                        if let Some(inst) = slot {
+                            let resp = resp.on_hover_text(format!(
+                                "{}\n{}\n信息条 {} · 右键：编辑 / 复制 / 删除",
+                                inst.action.name,
+                                inst.action.uuid,
+                                pos + 1
+                            ));
+                            if let Some(action) = key_context_menu(&resp, true, can_paste) {
+                                bar_menu = Some((pos, action));
+                            }
+                        } else if let Some(action) = key_context_menu(&resp, false, can_paste) {
+                            bar_menu = Some((pos, action));
+                        }
+                    }
+                });
+                if let Some((pos, payload)) = bar_dropped {
+                    match payload {
+                        DragPayload::LibraryAction { uuid } => {
+                            self.place_action_in_controller(&uuid, "Infobar", pos);
+                        }
+                        DragPayload::Aux { controller, from } if controller == "Infobar" => {
+                            self.move_aux_slot("Infobar", infobar_count, from, pos);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((pos, action)) = bar_menu {
+                    self.handle_aux_menu("Infobar", infobar_count, pos, action);
+                }
+                if let Some(pos) = bar_clicked {
+                    self.selected_slot = None;
+                    self.selected_aux = Some(("Infobar".to_owned(), pos));
+                    if let Some(profile) = self.profile.clone()
+                        && let Some(inst) = profile.infobars.get(pos).and_then(|s| s.as_ref())
+                    {
+                        let context = inst.context.clone();
+                        self.open_editor_context(&context);
+                    } else {
+                        self.close_editor();
+                    }
+                }
+            }
+
+            if touch_count > 0 {
+                ui.label(egui::RichText::new("触摸点").small().strong());
+                let mut tp_clicked: Option<usize> = None;
+                let mut tp_double: Option<usize> = None;
+                let mut tp_menu: Option<(usize, KeyMenuAction)> = None;
+                let mut tp_dropped: Option<(usize, DragPayload)> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for pos in 0..touch_count {
+                        let idx = key_count + pos;
+                        let slot = profile.keys.get(idx).and_then(|s| s.as_ref());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(64.0, 64.0),
+                            egui::Sense::CLICK | egui::Sense::DRAG,
+                        );
+                        let interaction = key_interaction(&resp);
+                        if slot.is_some() {
+                            resp.dnd_set_drag_payload(DragPayload::Key { from: idx });
+                        }
+                        let selected = self.selected_slot == Some(idx);
+                        let bg = if interaction.drop_hover {
+                            egui::Color32::from_rgb(48, 88, 142)
+                        } else if selected {
+                            egui::Color32::from_rgb(56, 104, 172)
+                        } else {
+                            egui::Color32::from_rgb(34, 36, 43)
+                        };
+                        ui.painter().rect_filled(rect, 8.0, bg);
+                        if let Some(inst) = slot {
+                            if let Some(tex) = self.key_texture(&ctx, inst) {
+                                let size = tex.size_vec2();
+                                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                                let draw = egui::Rect::from_center_size(rect.center(), size * scale);
+                                ui.painter().image(
+                                    tex.id(),
+                                    draw,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("触摸 {}", pos + 1),
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::from_rgb(90, 96, 110),
+                            );
+                        }
+                        if interaction.clicked {
+                            tp_clicked = Some(idx);
+                        }
+                        if interaction.double_clicked {
+                            tp_double = Some(idx);
+                        }
+                        if let Some(payload) = interaction.drop_payload {
+                            tp_dropped = Some((idx, payload));
+                        }
+                        if let Some(inst) = slot {
+                            let resp = resp.on_hover_text(format!(
+                                "{}\n{}\n触摸点 {} · 右键：编辑 / 复制 / 删除",
+                                inst.action.name,
+                                inst.action.uuid,
+                                pos + 1
+                            ));
+                            if let Some(action) = key_context_menu(&resp, true, can_paste) {
+                                tp_menu = Some((idx, action));
+                            }
+                        } else if let Some(action) = key_context_menu(&resp, false, can_paste) {
+                            tp_menu = Some((idx, action));
+                        }
+                    }
+                });
+                if let Some((idx, payload)) = tp_dropped {
+                    self.handle_key_drop(idx, payload);
+                }
+                if let Some((idx, action)) = tp_menu {
+                    self.handle_key_menu(idx, action);
+                }
+                if let Some(idx) = tp_double.or(tp_clicked) {
+                    self.selected_slot = Some(idx);
+                    self.selected_aux = None;
+                    self.open_editor(idx);
+                }
+            }
         }
 
+    }
+
+    /// 通知 core 当前选中的 Property Inspector 上下文变化。
+    fn sync_property_inspector(&mut self, next: Option<leandeck_core::shared::ActionContext>) {
+        let (old, new) = self.pi_session.transition(next);
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        let rt = crate::rt().clone();
+        rt.block_on(async {
+            leandeck_core::events::frontend::property_inspector::switch_property_inspector(old, new).await;
+        });
+    }
+
+    fn close_editor(&mut self) {
+        self.editor = None;
+        self.sync_property_inspector(None);
+    }
+
+    fn open_editor_context(&mut self, context: &leandeck_core::shared::ActionContext) {
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        let Some(inst) = find_instance_in_profile(&profile, context) else {
+            self.close_editor();
+            return;
+        };
+        let plugin_dir = leandeck_core::events::frontend::plugins::plugin_dir(&inst.action.plugin);
+        self.editor = Some(ActionEditor::new(inst, plugin_dir.as_ref()));
+        self.sync_property_inspector(Some(context.clone()));
     }
 
     fn open_editor(&mut self, idx: usize) {
         let Some(profile) = self.profile.clone() else {
             return;
         };
-        let Some(inst) = profile.keys.get(idx).and_then(|s| s.as_ref()).cloned() else {
-            self.editor = None;
+        let Some(context) = profile
+            .keys
+            .get(idx)
+            .and_then(|slot| slot.as_ref())
+            .map(|inst| inst.context.clone())
+        else {
+            self.close_editor();
             return;
         };
-        let plugin_dir = leandeck_core::events::frontend::plugins::plugin_dir(&inst.action.plugin);
-        self.editor = Some(ActionEditor::new(inst, plugin_dir.as_ref()));
+        self.open_editor_context(&context);
     }
 
     /// 官方右键菜单的「复制」是复制成一份独立动作，粘贴后两边互不影响。
@@ -1553,19 +1936,18 @@ impl LeanDeckApp {
                 // 正在编辑多动作/切换动作时，拖进来的动作加入子动作列表，
                 // 而不是替换整个键（对齐官方 ParentActionView 的拖放）。
                 if let Some(editor) = &self.editor
-                    && matches!(
-                        editor.instance.action.uuid.as_str(),
-                        "opendeck.multiaction" | "opendeck.toggleaction"
-                    )
+                    && leandeck_core::multi_action::is_container(&editor.instance.action.uuid)
                 {
                     let parent = editor.instance.context.clone();
                     self.apply_parent_edit(parent, ParentEditOp::Add(uuid));
                     return;
                 }
                 self.selected_slot = Some(idx);
+                self.selected_aux = None;
                 self.place_action_at(&uuid, idx);
             }
             DragPayload::Key { from } => self.move_key_slot(from, idx),
+            DragPayload::Aux { .. } => {}
         }
     }
 
@@ -1607,6 +1989,141 @@ impl LeanDeckApp {
         }
     }
 
+    /// 旋钮 / 信息条槽位之间移动或交换（与键格一致）。
+    fn move_aux_slot(&mut self, controller: &str, total: usize, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+            return;
+        };
+        let Some(source) = slot_instance(&profile, controller, from).cloned() else {
+            return;
+        };
+        let target = slot_instance(&profile, controller, to).cloned();
+        let make_ctx = |position: usize| leandeck_core::shared::Context {
+            device: device.clone(),
+            profile: profile.id.clone(),
+            controller: controller.to_owned(),
+            position: position as u8,
+        };
+        let rt = crate::rt().clone();
+        let result = if target.is_none() {
+            rt.block_on(async {
+                leandeck_core::events::frontend::instances::move_instance(
+                    leandeck_core::shared::Context::from(&source.context),
+                    make_ctx(to),
+                    false,
+                )
+                .await
+            })
+        } else {
+            let Some(target) = target else { return };
+            let Some(temp) = (0..total).find(|idx| {
+                *idx != from
+                    && *idx != to
+                    && slot_instance(&profile, controller, *idx).is_none()
+            }) else {
+                self.error("没有空槽位可做交换，请先腾出一个位置");
+                return;
+            };
+            rt.block_on(async {
+                leandeck_core::events::frontend::instances::move_instance(
+                    leandeck_core::shared::Context::from(&target.context),
+                    make_ctx(temp),
+                    false,
+                )
+                .await?;
+                leandeck_core::events::frontend::instances::move_instance(
+                    leandeck_core::shared::Context::from(&source.context),
+                    make_ctx(to),
+                    false,
+                )
+                .await?;
+                leandeck_core::events::frontend::instances::move_instance(
+                    leandeck_core::shared::Context::from(&target.context),
+                    make_ctx(from),
+                    false,
+                )
+                .await
+            })
+        };
+        match result {
+            Ok(Some(_)) => {
+                self.reload_profile();
+                if let Some(profile) = self.profile.clone()
+                    && let Some(inst) = slot_instance(&profile, controller, to)
+                {
+                    let context = inst.context.clone();
+                    self.selected_aux = Some((controller.to_owned(), to));
+                    self.selected_slot = None;
+                    self.open_editor_context(&context);
+                }
+                self.note("已调整槽位");
+            }
+            Ok(None) => self.error("移动失败：目标槽位不可用"),
+            Err(e) => self.error(format!("移动失败: {}", e.description)),
+        }
+    }
+
+    fn duplicate_aux_slot(&mut self, controller: &str, total: usize, position: usize) {
+        let Some(profile) = self.profile.clone() else { return };
+        let Some(inst) = slot_instance(&profile, controller, position).cloned() else {
+            return;
+        };
+        self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
+        let Some(target) = (0..total).find(|idx| slot_instance(&profile, controller, *idx).is_none()) else {
+            self.note("没有空槽位可放副本；已放入剪贴板");
+            return;
+        };
+        let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+            return;
+        };
+        self.paste_to_context(leandeck_core::shared::Context {
+            device,
+            profile: profile.id,
+            controller: controller.to_owned(),
+            position: target as u8,
+        });
+    }
+
+    fn handle_aux_menu(&mut self, controller: &str, total: usize, position: usize, action: KeyMenuAction) {
+        let Some(profile) = self.profile.clone() else { return };
+        let existing = slot_instance(&profile, controller, position).cloned();
+        match action {
+            KeyMenuAction::Edit => {
+                if let Some(inst) = existing {
+                    self.selected_aux = Some((controller.to_owned(), position));
+                    self.selected_slot = None;
+                    self.open_editor_context(&inst.context);
+                }
+            }
+            KeyMenuAction::Copy => {
+                if let Some(inst) = existing {
+                    self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
+                    self.note(format!("已复制动作「{}」", inst.action.name));
+                }
+            }
+            KeyMenuAction::Duplicate => self.duplicate_aux_slot(controller, total, position),
+            KeyMenuAction::Delete => {
+                if let Some(inst) = existing {
+                    self.delete_context(inst.context.clone());
+                }
+            }
+            KeyMenuAction::Paste => {
+                let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
+                    return;
+                };
+                self.paste_to_context(leandeck_core::shared::Context {
+                    device,
+                    profile: profile.id,
+                    controller: controller.to_owned(),
+                    position: position as u8,
+                });
+            }
+        }
+    }
+
     fn handle_key_menu(&mut self, idx: usize, action: KeyMenuAction) {
         match action {
             KeyMenuAction::Edit => {
@@ -1617,6 +2134,7 @@ impl LeanDeckApp {
                     .is_some_and(|s| s.is_some())
                 {
                     self.selected_slot = Some(idx);
+                    self.selected_aux = None;
                     self.open_editor(idx);
                 }
             }
@@ -1628,104 +2146,129 @@ impl LeanDeckApp {
     }
 
     fn copy_slot(&mut self, idx: usize) {
-        let Some(inst) = self
+        if let Some(inst) = self
             .profile
             .as_ref()
             .and_then(|p| p.keys.get(idx))
             .and_then(|s| s.as_ref())
             .cloned()
-        else {
-            return;
-        };
-        self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
-        self.selected_slot = Some(idx);
-        self.note(format!("已复制按键动作「{}」", inst.action.name));
+        {
+            self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
+            self.selected_slot = Some(idx);
+            self.selected_aux = None;
+            self.note(format!("已复制按键动作「{}」", inst.action.name));
+        }
     }
 
-    /// 右键「删除」/ Delete：与官方一致，直接清除该键动作并立即写回 profile。
-    fn delete_slot(&mut self, idx: usize) {
-        let Some(inst) = self
-            .profile
-            .as_ref()
-            .and_then(|p| p.keys.get(idx))
-            .and_then(|s| s.as_ref())
-            .cloned()
-        else {
+    /// 删除任意控制器上的动作（键 / 旋钮 / 信息条 / Multi Action 子动作）。
+    fn delete_context(&mut self, context: leandeck_core::shared::ActionContext) {
+        let Some(profile) = self.profile.clone() else {
             return;
         };
-        let deleted_ctx = leandeck_core::shared::Context::from(&inst.context);
+        let Some(inst) = find_instance_in_profile(&profile, &context) else {
+            return;
+        };
+        let deleted_ctx = leandeck_core::shared::Context::from(&context);
         let rt = crate::rt().clone();
         match rt.block_on(async {
-            leandeck_core::events::frontend::instances::remove_instance(inst.context.clone()).await
+            leandeck_core::events::frontend::instances::remove_instance(context.clone()).await
         }) {
             Ok(()) => {
-                if self.selected_slot == Some(idx) {
+                let selected = if let Some((controller, position)) = &self.selected_aux {
+                    controller == &context.controller && *position == context.position as usize
+                } else {
+                    context.controller == "Keypad" && self.selected_slot == Some(context.position as usize)
+                };
+                if selected {
                     self.selected_slot = None;
-                    self.editor = None;
+                    self.selected_aux = None;
+                    self.close_editor();
                 }
                 if self.clipboard.as_ref() == Some(&deleted_ctx) {
                     self.clipboard = None;
                 }
                 self.reload_profile();
-                self.note(format!("已删除按键动作「{}」", inst.action.name));
+                self.note(format!("已删除动作「{}」", inst.action.name));
             }
-            Err(e) => {
-                self.selected_slot = Some(idx);
-                self.error(format!("删除失败: {}", e.description));
+            Err(e) => self.error(format!("删除失败: {}", e.description)),
+        }
+    }
+
+    /// 右键「删除」/ Delete：与官方一致，直接清除该键动作并立即写回 profile。
+    fn delete_slot(&mut self, idx: usize) {
+        let Some(context) = self
+            .profile
+            .as_ref()
+            .and_then(|p| p.keys.get(idx))
+            .and_then(|s| s.as_ref())
+            .map(|inst| inst.context.clone())
+        else {
+            return;
+        };
+        self.delete_context(context);
+    }
+
+    /// 把剪贴板里的动作复制到任意控制器的空槽位。
+    fn paste_to_context(&mut self, destination: leandeck_core::shared::Context) {
+        let Some(source) = self.clipboard.clone() else {
+            self.note("没有可粘贴的动作");
+            return;
+        };
+        let Some(profile) = self.profile.clone() else {
+            return;
+        };
+        if slot_instance(&profile, &destination.controller, destination.position as usize).is_some() {
+            self.error("目标位置已有动作，不能粘贴");
+            return;
+        }
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::instances::move_instance(source, destination.clone(), true).await
+        }) {
+            Ok(Some(_)) => {
+                self.reload_profile();
+                if destination.controller == "Keypad" {
+                    self.selected_slot = Some(destination.position as usize);
+                    self.selected_aux = None;
+                } else {
+                    self.selected_slot = None;
+                    self.selected_aux = Some((destination.controller.clone(), destination.position as usize));
+                }
+                if let Some(profile) = self.profile.clone()
+                    && let Some(inst) = slot_instance(&profile, &destination.controller, destination.position as usize)
+                {
+                    let context = inst.context.clone();
+                    self.open_editor_context(&context);
+                }
+                self.note("已粘贴动作");
             }
+            Ok(None) => self.error("粘贴失败：原动作已不存在或目标位置不为空"),
+            Err(e) => self.error(format!("粘贴失败: {}", e.description)),
         }
     }
 
     /// 右键空键「粘贴」/ Ctrl+V：把复制的按键动作放到这个空键上。
     fn paste_to_slot(&mut self, idx: usize) {
-        let Some(source) = self.clipboard.clone() else {
-            self.note("没有可粘贴的按键动作");
-            return;
-        };
         let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
             return;
         };
-        if profile.keys.get(idx).and_then(|s| s.as_ref()).is_some() {
-            self.note("目标按键已有动作，不能粘贴");
-            return;
-        }
-        let destination = leandeck_core::shared::Context {
+        self.paste_to_context(leandeck_core::shared::Context {
             device,
             profile: profile.id,
             controller: "Keypad".to_owned(),
             position: idx as u8,
-        };
-        let rt = crate::rt().clone();
-        match rt.block_on(async {
-            leandeck_core::events::frontend::instances::move_instance(source, destination, true).await
-        }) {
-            Ok(Some(_)) => {
-                self.reload_profile();
-                self.selected_slot = Some(idx);
-                self.open_editor(idx);
-                self.note("已粘贴按键动作");
-            }
-            Ok(None) => self.error("粘贴失败：原按键已不存在或目标键不为空"),
-            Err(e) => self.error(format!("粘贴失败: {}", e.description)),
-        }
+        });
     }
 
-    fn trigger_slot_press(&mut self, idx: usize) {
-        let Some(inst) = self
-            .profile
-            .as_ref()
-            .and_then(|p| p.keys.get(idx))
-            .and_then(|s| s.as_ref())
-            .cloned()
-        else {
-            return;
-        };
+    fn trigger_context_press(&mut self, context: leandeck_core::shared::ActionContext) {
         let rt = crate::rt().clone();
-        let ctx = leandeck_core::shared::Context::from(&inst.context);
-        let _ = rt.block_on(async {
+        let ctx = leandeck_core::shared::Context::from(&context);
+        match rt.block_on(async {
             leandeck_core::events::frontend::instances::trigger_virtual_press(ctx).await
-        });
-        self.note("已触发按键");
+        }) {
+            Ok(()) => self.note(format!("已触发{}", if context.controller == "Infobar" { "（信息条无按下事件）" } else { "动作" })),
+            Err(e) => self.error(format!("触发失败: {}", e.description)),
+        }
     }
 
     /// 键格键盘操作：Delete 删除、Ctrl+C/V 复制粘贴、F2 编辑、方向键移动选择。
@@ -1748,25 +2291,60 @@ impl LeanDeckApp {
         let rows = device.rows.max(1) as usize;
         let key_count = cols * rows;
 
+        let selected_ctx: Option<leandeck_core::shared::Context> = if let Some((controller, position)) = self.selected_aux.clone() {
+            self.selected_device.clone().zip(self.profile.as_ref().map(|p| p.id.clone())).map(|(device, profile)| {
+                leandeck_core::shared::Context {
+                    device,
+                    profile,
+                    controller,
+                    position: position as u8,
+                }
+            })
+        } else {
+            self.selected_slot.and_then(|idx| {
+                self.profile
+                    .as_ref()?
+                    .keys
+                    .get(idx)?
+                    .as_ref()
+                    .map(|inst| leandeck_core::shared::Context::from(&inst.context))
+            })
+        };
+
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-            && let Some(idx) = self.selected_slot
+            && let Some(selected) = &selected_ctx
+            && let Some(profile) = self.profile.clone()
+            && let Some(inst) = slot_instance(&profile, &selected.controller, selected.position as usize)
         {
-            self.copy_slot(idx);
+            self.clipboard = Some(leandeck_core::shared::Context::from(&inst.context));
+            self.note(format!("已复制动作「{}」", inst.action.name));
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V))
-            && let Some(idx) = self.selected_slot
+            && let Some(target) = selected_ctx.clone()
         {
-            self.paste_to_slot(idx);
+            self.paste_to_context(target);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-            && let Some(idx) = self.selected_slot
+            && let Some(selected) = selected_ctx.clone()
         {
-            self.delete_slot(idx);
+            let context = self
+                .profile
+                .as_ref()
+                .and_then(|profile| slot_instance(profile, &selected.controller, selected.position as usize))
+                .map(|inst| inst.context.clone());
+            if let Some(context) = context {
+                self.delete_context(context);
+            }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
-            && let Some(idx) = self.selected_slot
+            && let Some(selected) = selected_ctx.clone()
         {
-            self.open_editor(idx);
+            if let Some(profile) = self.profile.clone()
+                && let Some(inst) = slot_instance(&profile, &selected.controller, selected.position as usize)
+            {
+                let context = inst.context.clone();
+                self.open_editor_context(&context);
+            }
         }
 
         let step = if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
@@ -1788,6 +2366,7 @@ impl LeanDeckApp {
             let next_col = (col + dc).clamp(0, cols as i32 - 1) as usize;
             let idx = (next_row * cols + next_col).min(key_count.saturating_sub(1));
             self.selected_slot = Some(idx);
+            self.selected_aux = None;
             self.open_editor(idx);
         }
     }
@@ -1798,35 +2377,51 @@ impl LeanDeckApp {
             return;
         };
 
-        // Multi Action / Toggle Action：官方显示的是子动作列表，不是 JSON 表单。
-        if matches!(
-            editor.instance.action.uuid.as_str(),
-            "opendeck.multiaction" | "opendeck.toggleaction"
-        ) {
+        // Multi Action 家族：显示子动作列表，而不是 JSON 表单。
+        if leandeck_core::multi_action::is_container(&editor.instance.action.uuid) {
             let parent = editor.instance.clone();
+            let kind = leandeck_core::multi_action::container_kind(&parent.action.uuid);
             ui.horizontal(|ui| {
                 ui.heading(&parent.action.name);
-                if parent.action.uuid == "opendeck.toggleaction" {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "第 {} / {} 个",
-                            parent.current_state as usize + 1,
-                            parent.children.as_ref().map_or(0, Vec::len)
-                        ))
-                        .small()
-                        .weak(),
-                    );
+                match kind {
+                    Some(leandeck_core::multi_action::ContainerKind::LegacyToggle) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "第 {} / {} 个（旧版兼容）",
+                                parent.current_state as usize + 1,
+                                parent.children.as_ref().map_or(0, Vec::len)
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    Some(leandeck_core::multi_action::ContainerKind::Switch) => {
+                        ui.label(
+                            egui::RichText::new(if parent.current_state % 2 == 0 {
+                                "下次执行：主序列"
+                            } else {
+                                "下次执行：副序列"
+                            })
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    _ => {}
                 }
             });
-            ui.label(
-                egui::RichText::new(if parent.action.uuid == "opendeck.toggleaction" {
-                    "每次按下切换到下一个动作。把动作从右侧拖进来，或用上/下调整顺序。"
-                } else {
-                    "按下时按顺序执行全部动作。数字是执行该动作前的等待毫秒数。"
-                })
-                .small()
-                .weak(),
-            );
+            let hint = match kind {
+                Some(leandeck_core::multi_action::ContainerKind::Switch) => {
+                    "Multi Action Switch：每次按下交替执行主序列与副序列；子动作不推进自身状态，用「输出状态」指定。"
+                }
+                Some(leandeck_core::multi_action::ContainerKind::Random) => {
+                    "Random Action：每次按下随机执行一个子动作。子动作不推进自身状态，用「输出状态」指定。"
+                }
+                Some(leandeck_core::multi_action::ContainerKind::LegacyToggle) => {
+                    "旧版单动作切换：每次按下切换到下一个动作。官方没有此独立动作，仅用于打开旧配置。"
+                }
+                _ => "Multi Action：按下时按顺序执行全部子动作；子动作不推进自身状态，用「输出状态」指定。",
+            };
+            ui.label(egui::RichText::new(hint).small().weak());
             ui.separator();
             self.multi_action_panel(ui, &parent);
             return;
@@ -1835,6 +2430,7 @@ impl LeanDeckApp {
         let outcome = editor.ui(ui);
         let context = editor.instance.context.clone();
         let settings = editor.instance.settings.clone();
+        let has_pi = !editor.instance.action.property_inspector.is_empty();
 
         match outcome {
             EditorOutcome::Apply => {
@@ -1874,6 +2470,7 @@ impl LeanDeckApp {
         let ctx = context.clone();
         let mut do_remove = false;
         let mut do_test = false;
+        let mut do_pi = false;
         ui.horizontal(|ui| {
             if ui.button("测试按下").clicked() {
                 do_test = true;
@@ -1881,39 +2478,47 @@ impl LeanDeckApp {
             if ui.button("删除此键").clicked() {
                 do_remove = true;
             }
+            if has_pi && ui.button("打开插件面板").clicked() {
+                do_pi = true;
+            }
         });
 
         if do_test {
-            self.trigger_slot_press(ctx.position as usize);
+            self.trigger_context_press(ctx.clone());
         }
 
         if do_remove {
-            self.delete_slot(ctx.position as usize);
+            self.delete_context(ctx.clone());
+        }
+
+        if do_pi {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::property_inspector::open_property_inspector(ctx.clone()).await
+            }) {
+                Ok(()) => self.note("已在浏览器打开插件面板；关闭标签页会通知插件面板已隐藏"),
+                Err(e) => self.error(format!("打开插件面板失败: {}", e.description)),
+            }
         }
     }
 
-    /// Multi Action / Toggle Action 的子动作列表（对齐官方 ParentActionView）。
+    /// Multi Action 家族的子动作列表（顺序 / 双序列切换 / 随机 / 旧版兼容）。
     fn multi_action_panel(&mut self, ui: &mut egui::Ui, parent: &ActionInstance) {
         let parent_context = parent.context.clone();
-        let is_toggle = parent.action.uuid == "opendeck.toggleaction";
+        let kind = leandeck_core::multi_action::container_kind(&parent.action.uuid);
+        let is_switch = kind == Some(leandeck_core::multi_action::ContainerKind::Switch);
+        let is_legacy = kind == Some(leandeck_core::multi_action::ContainerKind::LegacyToggle);
         let children = parent.children.clone().unwrap_or_default();
-        let delays: Vec<u64> = parent
-            .settings
-            .get("delays")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
-            .unwrap_or_default();
-
         let mut op: Option<ParentEditOp> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("multi_action_children")
             .auto_shrink([false, false])
-            .max_height(260.0)
+            .max_height(300.0)
             .show(ui, |ui| {
                 if children.is_empty() {
                     ui.label(
-                        egui::RichText::new("还没有子动作。把右侧动作拖到这里，或先选空位再点击。")
+                        egui::RichText::new("还没有子动作。把右侧动作拖到这里，或用下方下拉框添加。")
                             .small()
                             .weak(),
                     );
@@ -1921,14 +2526,17 @@ impl LeanDeckApp {
                 for (index, child) in children.iter().enumerate() {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let prefix = if is_switch {
+                                if child.sequence == 0 { "主" } else { "副" }
+                            } else {
+                                ""
+                            };
                             ui.label(
-                                egui::RichText::new(format!("{}.", index + 1))
+                                egui::RichText::new(format!("{prefix}{}.", index + 1))
                                     .monospace()
                                     .weak(),
                             );
-                            ui.label(
-                                egui::RichText::new(&child.action.name).strong(),
-                            );
+                            ui.label(egui::RichText::new(&child.action.name).strong());
                             ui.label(
                                 egui::RichText::new(&child.action.uuid)
                                     .small()
@@ -1958,26 +2566,91 @@ impl LeanDeckApp {
                                 },
                             );
                         });
-                        if !is_toggle && index + 1 < children.len() {
+
+                        if child.action.uuid == leandeck_core::shared::DELAY_ACTION_UUID {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("下一个动作前等待")
-                                        .small()
-                                        .weak(),
-                                );
-                                let mut ms = delays.get(index).copied().unwrap_or(100);
+                                ui.label(egui::RichText::new("等待").small().weak());
+                                let mut ms = child
+                                    .settings
+                                    .get("delay")
+                                    .or_else(|| child.settings.get("Delay"))
+                                    .and_then(|value| value.as_u64())
+                                    .unwrap_or(1000);
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut ms)
-                                            .range(0..=300_000)
+                                            .range(0..=600_000)
                                             .speed(10.0)
                                             .suffix(" ms"),
                                     )
+                                    .on_hover_text("Delay 子动作的等待时长，官方字段为小写 delay")
                                     .changed()
                                 {
-                                    op = Some(ParentEditOp::SetDelay { index, ms });
+                                    op = Some(ParentEditOp::SetDelayChild {
+                                        context: child.context.clone(),
+                                        ms,
+                                    });
                                 }
                             });
+                        } else if child.states.len() > 1 {
+                            let current = child.override_state.unwrap_or(0).min(1);
+                            let mut selected = current;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("输出状态").small().weak());
+                                egui::ComboBox::from_id_salt(("ma_override", index))
+                                    .selected_text(format!("状态 {}", current + 1))
+                                    .show_ui(ui, |ui| {
+                                        for state in 0..=(child.states.len().min(2) as u16 - 1) {
+                                            let label = if child.states[state as usize].name.is_empty() {
+                                                format!("状态 {}", state + 1)
+                                            } else {
+                                                format!("状态 {}（{}）", state + 1, child.states[state as usize].name)
+                                            };
+                                            ui.selectable_value(&mut selected, state, label);
+                                        }
+                                    });
+                                if selected != current {
+                                    op = Some(ParentEditOp::SetOverride {
+                                        context: child.context.clone(),
+                                        state: selected,
+                                    });
+                                }
+                                ui.label(
+                                    egui::RichText::new("不翻转子动作持久状态")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                        }
+
+                        if !is_legacy {
+                            let mut delay = child_delay_display(parent, index);
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("按下保持").small().weak());
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut delay.press_ms)
+                                            .range(1..=600_000)
+                                            .speed(5.0)
+                                            .suffix(" ms"),
+                                    )
+                                    .on_hover_text("Virtual Key Press：虚拟按下到松开的等待，官方默认 100ms")
+                                    .changed();
+                                ui.label(egui::RichText::new("下一动作前").small().weak());
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut delay.next_ms)
+                                            .range(1..=600_000)
+                                            .speed(5.0)
+                                            .suffix(" ms"),
+                                    )
+                                    .on_hover_text("Next Action：该动作结束到下一个动作开始的间隔，官方默认 100ms")
+                                    .changed();
+                            });
+                            if changed {
+                                op = Some(ParentEditOp::SetDelays { index, delay });
+                            }
                         }
                     });
                 }
@@ -2022,15 +2695,13 @@ impl LeanDeckApp {
                     if !action.visible_in_action_list {
                         return None;
                     }
-                    if is_toggle
-                        && matches!(
-                            action.uuid.as_str(),
-                            "opendeck.multiaction" | "opendeck.toggleaction"
-                        )
-                    {
+                    // 官方硬限制：Multi Action 家族不能嵌套。
+                    if leandeck_core::multi_action::is_container(&action.uuid) {
                         return None;
                     }
-                    if !is_toggle && !action.supported_in_multi_actions {
+                    if action.uuid != leandeck_core::shared::DELAY_ACTION_UUID
+                        && !action.supported_in_multi_actions
+                    {
                         return None;
                     }
                     Some((cat.clone(), action.name.clone(), action.uuid.clone()))
@@ -2073,8 +2744,7 @@ impl LeanDeckApp {
                 self.note("已触发组合动作");
             }
             if ui.button("删除此键").clicked() {
-                let slot = parent.context.position as usize;
-                self.delete_slot(slot);
+                self.delete_context(parent.context.clone());
             }
         });
     }
@@ -2139,12 +2809,12 @@ impl LeanDeckApp {
                     Err(e) => self.error(format!("调整顺序失败: {}", e.description)),
                 }
             }
-            ParentEditOp::SetDelay { index, ms } => {
+            ParentEditOp::SetDelays { index, delay } => {
                 match rt.block_on(async {
-                    leandeck_core::events::frontend::instances::set_child_delay(
+                    leandeck_core::events::frontend::instances::set_child_delays(
                         parent.clone(),
                         index,
-                        ms,
+                        delay,
                     )
                     .await
                 }) {
@@ -2155,24 +2825,41 @@ impl LeanDeckApp {
                     Err(e) => self.error(format!("保存等待时间失败: {}", e.description)),
                 }
             }
+            ParentEditOp::SetOverride { context, state } => {
+                match rt.block_on(async {
+                    leandeck_core::events::frontend::instances::set_child_override_state(
+                        context,
+                        Some(state),
+                    )
+                    .await
+                }) {
+                    Ok(()) => {
+                        self.reload_profile();
+                        self.open_parent_editor(parent);
+                    }
+                    Err(e) => self.error(format!("保存输出状态失败: {}", e.description)),
+                }
+            }
+            ParentEditOp::SetDelayChild { context, ms } => {
+                match rt.block_on(async {
+                    leandeck_core::events::frontend::instances::set_instance_settings(
+                        context,
+                        serde_json::json!({ "delay": ms }),
+                    )
+                    .await
+                }) {
+                    Ok(()) => {
+                        self.reload_profile();
+                        self.open_parent_editor(parent);
+                    }
+                    Err(e) => self.error(format!("保存 Delay 失败: {}", e.description)),
+                }
+            }
         }
     }
 
     fn open_parent_editor(&mut self, context: leandeck_core::shared::ActionContext) {
-        let Some(profile) = self.profile.clone() else {
-            return;
-        };
-        let Some(inst) = profile
-            .keys
-            .iter()
-            .flatten()
-            .find(|inst| inst.context == context)
-            .cloned()
-        else {
-            return;
-        };
-        let plugin_dir = leandeck_core::events::frontend::plugins::plugin_dir(&inst.action.plugin);
-        self.editor = Some(ActionEditor::new(inst, plugin_dir.as_ref()));
+        self.open_editor_context(&context);
     }
 
     fn actions_page(&mut self, ui: &mut egui::Ui) {
@@ -2203,11 +2890,12 @@ impl LeanDeckApp {
         }
 
         let target_slot = self.selected_slot;
+        let target_aux = self.selected_aux.clone();
         let mut place: Option<String> = None;
         let mut hint_no_slot = false;
 
         ui.label(
-            egui::RichText::new("拖到键格上，或先选中键再点击。")
+            egui::RichText::new("拖到键格 / 旋钮 / 信息条上，或先选中一个槽位再点击。")
                 .small()
                 .weak(),
         );
@@ -2229,7 +2917,7 @@ impl LeanDeckApp {
 
                     let resp = action_row(ui, name, uuid);
                     if resp.clicked() {
-                        if target_slot.is_some() {
+                        if target_slot.is_some() || target_aux.is_some() {
                             place = Some(uuid.clone());
                         } else {
                             hint_no_slot = true;
@@ -2243,27 +2931,42 @@ impl LeanDeckApp {
             });
 
         if let Some(uuid) = place {
-            self.place_action(&uuid);
+            if let Some((controller, position)) = target_aux {
+                self.place_action_in_controller(&uuid, &controller, position);
+            } else {
+                self.place_action(&uuid);
+            }
         }
         if hint_no_slot {
-            self.note("先在键格上点一个键，再选动作");
+            self.note("先在设备页点选键、旋钮或信息条，再选动作");
         }
     }
 
     fn place_action(&mut self, uuid: &str) {
+        if let Some((controller, position)) = self.selected_aux.clone() {
+            self.place_action_in_controller(uuid, &controller, position);
+            return;
+        }
         let Some(idx) = self.selected_slot else {
-            self.error("先在设备页选一个键");
+            self.error("先在设备页选一个键或旋钮");
             return;
         };
         self.place_action_at(uuid, idx);
     }
 
     fn place_action_at(&mut self, uuid: &str, idx: usize) {
+        self.place_action_in_controller(uuid, "Keypad", idx);
+    }
+
+    fn place_action_in_controller(&mut self, uuid: &str, controller: &str, position: usize) {
+        if leandeck_core::builtin_actions::is_multi_action_only(uuid) {
+            self.error("Delay 只能添加为 Multi Action / Multi Action Switch / Random Action 的子动作");
+            return;
+        }
         let (Some(device), Some(profile)) = (self.selected_device.clone(), self.profile.clone()) else {
-            self.error("先在设备页选一个键");
+            self.error("先在设备页选一个槽位");
             return;
         };
-
         let Some(action) = self
             .categories
             .iter()
@@ -2273,23 +2976,23 @@ impl LeanDeckApp {
         else {
             return;
         };
-
-        if let Some(existing) = profile.keys.get(idx).and_then(|s| s.as_ref()) {
+        if let Some(existing) = slot_instance(&profile, controller, position) {
             self.pending_replace = Some(PendingReplace {
-                slot: idx,
+                controller: controller.to_owned(),
+                slot: position,
                 uuid: uuid.to_owned(),
                 new_name: action.name.clone(),
                 old_name: existing.action.name.clone(),
             });
             self.note(format!(
-                "键位 {} 已有动作「{}」，请确认替换",
-                idx + 1,
+                "{} {} 已有动作「{}」，请确认替换",
+                controller_label(controller),
+                position + 1,
                 existing.action.name
             ));
             return;
         }
-
-        self.commit_place_action(device, profile, action, idx, false);
+        self.commit_place_action_in(device, profile, action, controller, position, false);
     }
 
     fn confirm_replace(&mut self, pending: PendingReplace) {
@@ -2309,7 +3012,7 @@ impl LeanDeckApp {
         };
 
         let rt = crate::rt().clone();
-        if let Some(existing) = profile.keys.get(pending.slot).and_then(|s| s.as_ref()) {
+        if let Some(existing) = slot_instance(&profile, &pending.controller, pending.slot).cloned() {
             let ctx = existing.context.clone();
             if let Err(e) = rt.block_on(async {
                 leandeck_core::events::frontend::instances::remove_instance(ctx).await
@@ -2319,22 +3022,30 @@ impl LeanDeckApp {
             }
         }
 
-        self.commit_place_action(device, profile, action, pending.slot, true);
+        self.commit_place_action_in(
+            device,
+            profile,
+            action,
+            &pending.controller,
+            pending.slot,
+            true,
+        );
     }
 
-    fn commit_place_action(
+    fn commit_place_action_in(
         &mut self,
         device: String,
         profile: Profile,
         action: leandeck_core::shared::Action,
-        idx: usize,
+        controller: &str,
+        position: usize,
         replaced: bool,
     ) {
         let context = leandeck_core::shared::Context {
             device,
             profile: profile.id,
-            controller: "Keypad".to_owned(),
-            position: idx as u8,
+            controller: controller.to_owned(),
+            position: position as u8,
         };
 
         let rt = crate::rt().clone();
@@ -2346,12 +3057,22 @@ impl LeanDeckApp {
             )
             .await
         }) {
-            Ok(Some(_)) => {
+            Ok(Some(inst)) => {
                 self.reload_profile();
-                self.open_editor(idx);
+                if controller == "Keypad" {
+                    self.selected_slot = Some(position);
+                    self.selected_aux = None;
+                } else {
+                    self.selected_slot = None;
+                    self.selected_aux = Some((controller.to_owned(), position));
+                }
+                self.open_editor_context(&inst.context);
                 self.note(if replaced { "已替换动作" } else { "已放置动作" });
             }
-            Ok(None) => self.error("无法放置动作：这个动作不支持键盘位置"),
+            Ok(None) => self.error(format!(
+                "无法放置动作：这个动作不支持{}，或不能放进当前容器",
+                controller_label(controller)
+            )),
             Err(e) => self.error(format!("放置失败: {}", e.description)),
         }
     }
@@ -2463,9 +3184,13 @@ impl LeanDeckApp {
         ui.add_space(6.0);
         ui.separator();
         ui.label(egui::RichText::new("安装插件").strong());
+        let mut install_from_file = false;
         ui.horizontal(|ui| {
             if ui.button("从 Elgato 导入").clicked() {
                 self.import_elgato();
+            }
+            if ui.button("从文件安装…").clicked() {
+                install_from_file = true;
             }
             if ui.button("打开插件目录").clicked() {
                 let dir = self.config.join("plugins");
@@ -2473,8 +3198,28 @@ impl LeanDeckApp {
                 let _ = open::that_detached(dir);
             }
         });
+        if install_from_file
+            && let Some(path) = leandeck_core::ui().pick_file("选择 Stream Deck 插件压缩包 (.streamDeckPlugin)")
+        {
+            let rt = crate::rt().clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::plugins::install_plugin(
+                    leandeck_core::ui_sink::ui(),
+                    None,
+                    Some(path.to_string_lossy().into_owned()),
+                    None,
+                )
+                .await
+            }) {
+                Ok(()) => {
+                    self.note("插件已安装");
+                    self.reload_all();
+                }
+                Err(e) => self.error(format!("安装失败: {}", e.description)),
+            }
+        }
         ui.label(
-            egui::RichText::new("导入会把 Elgato 的 .sdPlugin 复制到本应用目录（已存在的跳过）")
+            egui::RichText::new("从 Elgato 导入会复制 .sdPlugin；也可以直接选择官方 .streamDeckPlugin 压缩包安装")
                 .small()
                 .weak(),
         );
@@ -2950,7 +3695,8 @@ impl eframe::App for LeanDeckApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "键位 {} 已有动作「{}」。",
+                        "{} {} 已有动作「{}」。",
+                        controller_label(&pending.controller),
                         pending.slot + 1,
                         pending.old_name
                     ));
@@ -3139,6 +3885,21 @@ mod tests {
             key_menu_entries(false, true),
             vec![KeyMenuEntry::Paste { enabled: true }]
         );
+    }
+
+    #[test]
+    fn slot_lookup_covers_keys_encoders_and_infobars() {
+        let profile: Profile = serde_json::from_value(serde_json::json!({
+            "id": "P",
+            "keys": [null, null],
+            "sliders": [],
+            "infobars": []
+        }))
+        .unwrap();
+        assert!(slot_instance(&profile, "Keypad", 0).is_none());
+        assert_eq!(controller_label("Encoder"), "旋钮");
+        assert_eq!(controller_label("Infobar"), "信息条");
+        assert_eq!(controller_label("Keypad"), "键位");
     }
 
     #[test]

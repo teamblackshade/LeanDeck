@@ -183,6 +183,47 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
         }
     }
 
+    // 信息条（Neo 的宽条）单独存放在 profile.infobars。
+    for (position, slot) in profile.infobars.iter().enumerate() {
+        if let Some(instance) = slot {
+            let context = Context {
+                device: device_id.to_owned(),
+                profile: selected.clone(),
+                controller: "Infobar".to_owned(),
+                position: position as u8,
+            };
+            let image = crate::key_render::render_instance(instance);
+            push_key(&context, image).await;
+        } else {
+            let context = Context {
+                device: device_id.to_owned(),
+                profile: selected.clone(),
+                controller: "Infobar".to_owned(),
+                position: position as u8,
+            };
+            push_key(&context, None).await;
+        }
+    }
+
+    // Neo 的触摸点存在 keys 末尾（key_count..key_count+touchpoints）。
+    for position in key_count..key_count + device.touchpoints as usize {
+        let context = Context {
+            device: device_id.to_owned(),
+            profile: selected.clone(),
+            controller: "Keypad".to_owned(),
+            position: position as u8,
+        };
+        match profile.keys.get(position).and_then(|slot| slot.as_ref()) {
+            Some(instance) => {
+                if !is_plugin_owned(instance) {
+                    let image = crate::key_render::render_instance(instance);
+                    push_key(&context, image).await;
+                }
+            }
+            None => push_key(&context, None).await,
+        }
+    }
+
     // 插件键：跳过本地渲染，但要**通知插件重画**。
     //
     // 之前只是 `continue` 跳过，结果屏幕清空后插件内部的「已画过」

@@ -68,6 +68,12 @@ pub struct DiskActionInstance {
 	pub current_state: u16,
 	pub settings: serde_json::Value,
 	pub children: Option<Vec<DiskActionInstance>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub override_state: Option<u16>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub multi_action_delays: Option<Vec<crate::shared::ChildDelay>>,
+	#[serde(default)]
+	pub sequence: u8,
 }
 
 impl From<ActionInstance> for DiskActionInstance {
@@ -144,6 +150,9 @@ impl From<ActionInstance> for DiskActionInstance {
 			current_state: value.current_state,
 			settings: value.settings,
 			children: value.children.map(|c| c.into_iter().map(|v| v.into()).collect()),
+			override_state: value.override_state,
+			multi_action_delays: value.multi_action_delays,
+			sequence: value.sequence,
 		}
 	}
 }
@@ -200,6 +209,9 @@ impl DiskActionInstance {
 			current_state: self.current_state,
 			settings: self.settings,
 			children: self.children.map(|c| c.into_iter().map(|v| v.into_action_instance(path)).collect()),
+			override_state: self.override_state,
+			multi_action_delays: self.multi_action_delays,
+			sequence: self.sequence,
 		}
 	}
 }

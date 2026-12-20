@@ -33,12 +33,44 @@ pub async fn init_webserver(prefix: PathBuf) {
 
 	for request in server.incoming_requests() {
 		let mut url = urlencoding::decode(request.url()).unwrap().into_owned();
+
+		// 原生 GUI 的「打开插件面板」入口：生成包装页并内嵌插件 PI。
+		if let Some(encoded) = url.strip_prefix("/__leandeck_pi/") {
+			let context_str = encoded.split('?').next().unwrap_or(encoded);
+			if let Some(html) = property_inspector_bridge_html(context_str).await {
+				let mut response = Response::from_string(html);
+				response.add_header(Header {
+					field: "Content-Type".parse().unwrap(),
+					value: "text/html; charset=utf-8".parse().unwrap(),
+				});
+				let _ = request.respond(response);
+			} else {
+				let _ = request.respond(Response::empty(404));
+			}
+			continue;
+		}
+
 		if url.contains('?') {
 			url = url.split_once('?').unwrap().0.to_owned();
 		}
 		#[cfg(target_os = "windows")]
 		let url = url[1..].replace('/', "\\");
-		let path = Path::new(url.trim_end_matches("|opendeck_property_inspector").trim_end_matches("|opendeck_property_inspector_child"));
+		let raw_path = url
+			.trim_end_matches("|opendeck_property_inspector")
+			.trim_end_matches("|opendeck_property_inspector_child");
+		let mut path_buf = PathBuf::from(raw_path);
+		let path = if !matches!(tokio::fs::try_exists(&path_buf).await, Ok(true))
+			&& path_buf.file_name().is_some_and(|name| name.eq_ignore_ascii_case("pi.html"))
+		{
+			// 一些 Elgato 插件的清单写 `pi.html`，实际文件是 `index.html`。
+			let fallback = path_buf.with_file_name("index.html");
+			if matches!(tokio::fs::try_exists(&fallback).await, Ok(true)) {
+				path_buf = fallback;
+			}
+			path_buf.as_path()
+		} else {
+			path_buf.as_path()
+		};
 
 		if !matches!(tokio::fs::try_exists(path).await, Ok(true)) {
 			let _ = request.respond(Response::empty(404));
@@ -183,4 +215,45 @@ pub async fn init_webserver(prefix: PathBuf) {
 			}
 		}
 	}
+}
+
+/// 构造 Property Inspector 包装页：iframe 载入插件 PI HTML，再通过现有注入桥发送
+/// 官方 `connect` 参数数组。浏览器标签页关闭时 WebSocket 自动断开，PI 生命周期完整。
+async fn property_inspector_bridge_html(context_str: &str) -> Option<String> {
+	let context: crate::shared::ActionContext = context_str.parse().ok()?;
+	let (info, action_info) = crate::events::frontend::property_inspector::property_inspector_connect_payload(context.clone())
+		.await
+		.ok()?;
+	let pi_path = {
+		let locks = crate::store::profiles::acquire_locks().await;
+		let instance = crate::store::profiles::get_instance(&context, &locks).await.ok()??;
+		instance.action.property_inspector.clone()
+	};
+	if pi_path.is_empty() {
+		return None;
+	}
+	let port = *crate::plugin::PORT_BASE;
+	let register = "registerPropertyInspector";
+	let payload = serde_json::json!([port, context_str, register, info, action_info]);
+	let payload_json = serde_json::to_string(&payload).ok()?;
+	let iframe_src = format!("/{}|opendeck_property_inspector", pi_path.replace('\\', "/").trim_start_matches('/'));
+	let iframe_src_json = serde_json::to_string(&iframe_src).ok()?;
+	Some(format!(
+		r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>LeanDeck Property Inspector</title>
+<style>html,body{{margin:0;height:100%;background:#2d2d2d;overflow:hidden}}iframe{{border:0;width:100%;height:100%;display:block}}</style>
+</head><body><iframe id="pi" title="Property Inspector"></iframe>
+<script>
+const frame = document.getElementById('pi');
+frame.src = {iframe_src_json};
+frame.addEventListener('load', () => {{
+  frame.contentWindow.postMessage({{ event: 'connect', payload: {payload_json} }}, '*');
+}});
+window.addEventListener('message', (event) => {{
+  if (event.data && event.data.event === 'openUrl') window.open(event.data.payload, '_blank');
+}});
+</script></body></html>"#,
+		iframe_src_json = iframe_src_json,
+		payload_json = payload_json,
+	))
 }

@@ -335,6 +335,9 @@ mod tests {
             current_state: 0,
             settings: serde_json::Value::Null,
             children: None,
+            override_state: None,
+            multi_action_delays: None,
+            sequence: 0,
         };
 
         let s = shanghai();

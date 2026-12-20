@@ -26,17 +26,35 @@ struct GenericInstancePayload {
 	controller: String,
 	state: u16,
 	isInMultiAction: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	userDesiredState: Option<u16>,
 }
 
 impl GenericInstancePayload {
 	fn new(instance: &crate::shared::ActionInstance) -> Self {
+		Self::build(instance, None, instance.context.index != 0)
+	}
+
+	/// Multi Action 子动作：不翻转持久 state，用 `userDesiredState` 告诉插件要跑哪个状态。
+	fn for_multi(instance: &crate::shared::ActionInstance) -> Self {
+		Self::build(
+			instance,
+			Some(crate::multi_action::desired_state(instance)),
+			true,
+		)
+	}
+
+	fn build(instance: &crate::shared::ActionInstance, desired: Option<u16>, in_multi: bool) -> Self {
 		let coordinates = match &instance.context.controller[..] {
 			"Encoder" => Coordinates {
 				row: 0,
 				column: instance.context.position,
 			},
 			_ => {
-				let columns = crate::shared::DEVICES.get(&instance.context.device).unwrap().columns;
+				let columns = crate::shared::DEVICES
+					.get(&instance.context.device)
+					.map(|device| device.columns.max(1))
+					.unwrap_or(5);
 				Coordinates {
 					row: instance.context.position / columns,
 					column: instance.context.position % columns,
@@ -49,7 +67,8 @@ impl GenericInstancePayload {
 			coordinates,
 			controller: instance.context.controller.clone(),
 			state: instance.current_state,
-			isInMultiAction: instance.context.index != 0,
+			isInMultiAction: in_multi,
+			userDesiredState: desired,
 		}
 	}
 }

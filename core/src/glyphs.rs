@@ -47,6 +47,8 @@ pub fn glyph_for(uuid: &str, settings: &serde_json::Value) -> Option<Glyph> {
         "com.elgato.streamdeck.page.next" => Some(Glyph::PageNext),
         "com.elgato.streamdeck.page.previous" => Some(Glyph::PagePrevious),
         "opendeck.multiaction" => Some(Glyph::MultiAction),
+        "opendeck.multiaction_switch" => Some(Glyph::ToggleAction),
+        "opendeck.randomaction" => Some(Glyph::MultiAction),
         "opendeck.toggleaction" => Some(Glyph::ToggleAction),
         "com.elgato.streamdeck.system.hotkey" => hotkey_glyph(settings),
         _ => None,
@@ -626,6 +628,8 @@ mod tests {
     fn multi_and_toggle_actions_have_glyphs() {
         let none = serde_json::json!({});
         assert_eq!(glyph_for("opendeck.multiaction", &none), Some(Glyph::MultiAction));
+        assert_eq!(glyph_for("opendeck.multiaction_switch", &none), Some(Glyph::ToggleAction));
+        assert_eq!(glyph_for("opendeck.randomaction", &none), Some(Glyph::MultiAction));
         assert_eq!(glyph_for("opendeck.toggleaction", &none), Some(Glyph::ToggleAction));
     }
 

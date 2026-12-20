@@ -106,6 +106,12 @@ struct V3Action {
 	/// 多动作的子动作。
 	#[serde(default)]
 	actions: Vec<V3SubActionGroup>,
+	/// 多动作子动作希望切换到的状态。省略 = 0。
+	#[serde(default, rename = "OverrideState")]
+	override_state: Option<i64>,
+	/// 官方父动作上的双延迟数组（字段形状未文档化，做容错解析）。
+	#[serde(default, rename = "MultiActionDelays")]
+	multi_action_delays: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -540,41 +546,89 @@ fn build_profile(
 	};
 
 	for controller in &page.controllers {
-		// 只处理键盘；旋钮/触摸条 LeanDeck 目前用不上
-		if controller.controller_type != "Keypad" {
-			continue;
-		}
+		match controller.controller_type.as_str() {
+			"Keypad" => {
+				for (position, action) in &controller.actions {
+					let Some(index) = position_to_index(position, columns) else {
+						report
+							.warnings
+							.push(format!("无法解析位置 {position}"));
+						continue;
+					};
+					// Neo 的触摸点跟在物理键之后，允许超出 rows×cols。
+					if index >= key_count + 2 {
+						report.keys_skipped += 1;
+						report
+							.warnings
+							.push(format!("位置 {position} 超出设备范围"));
+						continue;
+					}
+					if profile.keys.len() <= index {
+						profile.keys.resize(index + 1, None);
+					}
 
-		for (position, action) in &controller.actions {
-			let Some(index) = position_to_index(position, columns) else {
-				report
-					.warnings
-					.push(format!("无法解析位置 {position}"));
-				continue;
-			};
-			if index >= key_count {
-				report.keys_skipped += 1;
-				report
-					.warnings
-					.push(format!("位置 {position} 超出设备范围"));
-				continue;
-			}
+					let Some(instance) = convert_action(action, device, profile_name, index as u8) else {
+						report.keys_skipped += 1;
+						continue;
+					};
 
-			let instance = match convert_action(action, device, profile_name, index as u8) {
-				Some(i) => i,
-				None => {
-					report.keys_skipped += 1;
-					continue;
+					profile.keys[index] = Some(instance);
+					report.keys_migrated += 1;
 				}
-			};
-
-			profile.keys[index] = Some(instance);
-			report.keys_migrated += 1;
+			}
+			// Plus / Plus XL 的旋钮 + 触摸屏动作；位置取 `"列,行"` 的第一项。
+			"Encoder" => {
+				for (position, action) in &controller.actions {
+					let Some(index) = encoder_position(position) else {
+						report.warnings.push(format!("无法解析旋钮位置 {position}"));
+						continue;
+					};
+					if profile.sliders.len() <= index {
+						profile.sliders.resize(index + 1, None);
+					}
+					if let Some(mut instance) = convert_action(action, device, profile_name, index as u8) {
+						set_controller_recursive(&mut instance, "Encoder", index as u8);
+						profile.sliders[index] = Some(instance);
+						report.keys_migrated += 1;
+					}
+				}
+			}
+			// Neo 的信息条。
+			"Infobar" | "InfoBar" => {
+				for (position, action) in &controller.actions {
+					let index = encoder_position(position).unwrap_or(0);
+					if profile.infobars.len() <= index {
+						profile.infobars.resize(index + 1, None);
+					}
+					if let Some(mut instance) = convert_action(action, device, profile_name, index as u8) {
+						set_controller_recursive(&mut instance, "Infobar", index as u8);
+						profile.infobars[index] = Some(instance);
+						report.keys_migrated += 1;
+					}
+				}
+			}
+			_ => {}
 		}
 	}
 
 	let _ = page_id;
 	Ok(profile)
+}
+
+fn encoder_position(position: &str) -> Option<usize> {
+	position.split(',').next()?.trim().parse().ok()
+}
+
+fn set_controller_recursive(instance: &mut crate::shared::ActionInstance, controller: &str, position: u8) {
+	instance.context.controller = controller.to_owned();
+	instance.context.position = position;
+	if let Some(children) = &mut instance.children {
+		for (index, child) in children.iter_mut().enumerate() {
+			child.context.controller = controller.to_owned();
+			child.context.position = position;
+			child.context.index = index as u16 + 1;
+		}
+	}
 }
 
 /// `"a,b"` → 线性索引。
@@ -637,40 +691,75 @@ fn convert_action(
 				} else {
 					s.title_color.clone()
 				},
+				alignment: if s.title_alignment.is_empty() {
+					"bottom".to_owned()
+				} else {
+					s.title_alignment.to_lowercase()
+				},
 				..Default::default()
 			})
 			.collect()
 	};
 
-	// 多动作：把子动作也转过来
+	// Multi Action 家族：把官方两个槽位（primary / secondary）转成 LeanDeck 容器。
 	//
-	// Elgato 用 `com.elgato.streamdeck.multiactions.routine`，LeanDeck 内部
-	// 用 `opendeck.multiaction`（这个标识符不能改）。不改写的话，keypad 里
-	// 判断 `uuid == "opendeck.multiaction"` 永远不成立，宏按键按下去毫无反应。
-	let children = if action.uuid.ends_with("multiactions.routine") {
-		let mut kids = Vec::new();
-		for group in &action.actions {
+	// 普通 routine 只取槽位 0；routine2 是 Multi Action Switch，两个槽位的子动作都保留，
+	// 并用 `sequence` 标记所属序列；random 取主列表。
+	let raw_uuid = action.uuid.as_str();
+	let switch_uuid = crate::shared::MULTI_ACTION_SWITCH_UUID;
+	let sequential_uuid = crate::shared::MULTI_ACTION_UUID;
+	let random_uuid = crate::shared::RANDOM_ACTION_UUID;
+	let is_routine2 = raw_uuid == "com.elgato.streamdeck.multiactions.routine2" || raw_uuid == switch_uuid;
+	let is_random = raw_uuid == "com.elgato.streamdeck.multiactions.random" || raw_uuid == random_uuid;
+	let has_secondary = action.actions.get(1).is_some_and(|group| !group.actions.is_empty());
+	let (uuid, is_switch, is_sequential) = if is_routine2 {
+		(switch_uuid.to_owned(), true, false)
+	} else if is_random {
+		(random_uuid.to_owned(), false, false)
+	} else if raw_uuid == "com.elgato.streamdeck.multiactions.routine" || raw_uuid == sequential_uuid {
+		if has_secondary {
+			// 迁移数据里把 routine + 副序列写在一起时，升级为 Switch，避免丢掉副序列。
+			(switch_uuid.to_owned(), true, true)
+		} else {
+			(sequential_uuid.to_owned(), false, true)
+		}
+	} else if raw_uuid == crate::shared::TOGGLE_ACTION_UUID {
+		(crate::shared::TOGGLE_ACTION_UUID.to_owned(), false, false)
+	} else {
+		(raw_uuid.to_owned(), false, false)
+	};
+	let is_container = is_sequential || is_switch || is_random || raw_uuid == crate::shared::TOGGLE_ACTION_UUID;
+
+	let mut children: Vec<crate::shared::ActionInstance> = Vec::new();
+	if is_container {
+		for (group_index, group) in action.actions.iter().enumerate() {
+			let take_group = if is_sequential || is_random {
+				group_index == 0
+			} else {
+				group_index < 2
+			};
+			if !take_group {
+				continue;
+			}
 			for child in &group.actions {
-				if let Some(mut instance) =
-					convert_action(child, device, profile, position)
-				{
+				if let Some(mut instance) = convert_action(child, device, profile, position) {
 					// 子动作 index 必须从 1 开始：index 0 与父动作的
 					// ActionContext 完全相同，删除/改设置会误伤父动作。
-					instance.context.index = (kids.len() + 1) as u16;
-					kids.push(instance);
+					instance.context.index = (children.len() + 1) as u16;
+					instance.sequence = if is_switch { group_index.min(1) as u8 } else { 0 };
+					children.push(instance);
 				}
 			}
 		}
-		(!kids.is_empty()).then_some(kids)
+	}
+	let children = is_container.then_some(children);
+	let multi_action_delays = if is_container {
+		action
+			.multi_action_delays
+			.as_ref()
+			.and_then(parse_multi_action_delays)
 	} else {
 		None
-	};
-
-	let is_multi_action = action.uuid.ends_with("multiactions.routine");
-	let uuid = if is_multi_action {
-		"opendeck.multiaction".to_owned()
-	} else {
-		action.uuid.clone()
 	};
 
 	Some(crate::shared::ActionInstance {
@@ -699,11 +788,55 @@ fn convert_action(
 			position,
 			index: 0,
 		},
-		states,
+		states: states.clone(),
 		current_state: action.state,
 		settings: action.settings.clone(),
 		children,
+		override_state: normalize_override_state(action.override_state, states.len()),
+		multi_action_delays,
+		sequence: 0,
 	})
+}
+
+/// 官方省略 `OverrideState` = 0；负值或越界按文档建议回退到 0。
+fn normalize_override_state(raw: Option<i64>, states_len: usize) -> Option<u16> {
+	let value = raw?;
+	let max = states_len.saturating_sub(1).min(1) as i64;
+	if value < 0 || value > max {
+		Some(0)
+	} else {
+		Some(value as u16)
+	}
+}
+
+/// 容错读取父动作的 `MultiActionDelays`。
+///
+/// 官方没有给出落盘样本；接受 `[{Delay1, Delay2}]`，并兼容
+/// `VirtualKeyPress` / `NextAction` 以及小写字段名。
+fn parse_multi_action_delays(value: &serde_json::Value) -> Option<Vec<crate::shared::ChildDelay>> {
+	let array = value.as_array()?;
+	if array.is_empty() {
+		return None;
+	}
+	let number = |item: &serde_json::Value, keys: &[&str]| -> Option<u64> {
+		keys.iter().find_map(|key| {
+			item.get(*key).and_then(|v| {
+				v.as_u64()
+					.or_else(|| v.as_i64().map(|n| n.max(0) as u64))
+					.or_else(|| v.as_f64().map(|n| n.max(0.0) as u64))
+			})
+		})
+	};
+	let delays = array
+		.iter()
+		.map(|item| crate::shared::ChildDelay {
+			press_ms: number(item, &["Delay1", "VirtualKeyPress", "VirtualKeyPressDuration", "press_ms", "delay1"])
+				.unwrap_or(100),
+			next_ms: number(item, &["Delay2", "NextAction", "NextActionDelay", "next_ms", "delay2"])
+				.unwrap_or(100),
+		})
+		.collect::<Vec<_>>();
+	Some(delays)
 }
 
 /// 把 `Images/xxx.png` 改写成 LeanDeck 的绝对路径。
@@ -738,7 +871,12 @@ fn rewrite_image_paths(profile: &mut crate::shared::Profile, device: &str, profi
 		}
 	};
 
-	for slot in profile.keys.iter_mut().chain(profile.sliders.iter_mut()) {
+	for slot in profile
+		.keys
+		.iter_mut()
+		.chain(profile.sliders.iter_mut())
+		.chain(profile.infobars.iter_mut())
+	{
 		if let Some(instance) = slot {
 			for state in &mut instance.states {
 				rewrite(state);
@@ -820,5 +958,153 @@ mod tests {
 		// 8 列 4 行 = 32 键，行 4 越界（行号是第二个数）
 		let idx = position_to_index("0,4", 8).unwrap();
 		assert!(idx >= 32);
+	}
+
+	#[test]
+	fn migration_preserves_override_state_and_dual_delays() {
+		let action: V3Action = serde_json::from_value(serde_json::json!({
+			"Name": "Multi Action",
+			"UUID": "com.elgato.streamdeck.multiactions.routine",
+			"Settings": {},
+			"States": [{ "Title": "Macro" }],
+			"Actions": [
+				{ "Actions": [
+					{
+						"Name": "Mute",
+						"UUID": "com.test.mute",
+						"Settings": {},
+						"State": 0,
+						"OverrideState": 1,
+						"States": [{ "Title": "On" }, { "Title": "Off" }]
+					},
+					{
+						"Name": "Delay",
+						"UUID": "com.elgato.streamdeck.multiactions.delay",
+						"Settings": { "delay": 25 },
+						"States": [{}]
+					}
+				]},
+				{ "Actions": [] }
+			],
+			"MultiActionDelays": [{ "Delay1": 40, "Delay2": 75 }]
+		}))
+		.unwrap();
+
+		let instance = convert_action(&action, "sd-test", "p", 0).expect("macro should convert");
+		assert_eq!(instance.action.uuid, "opendeck.multiaction");
+		let children = instance.children.expect("children");
+		assert_eq!(children.len(), 2, "second empty routine group must not add children");
+		assert_eq!(children[0].override_state, Some(1));
+		assert_eq!(children[1].action.uuid, "com.elgato.streamdeck.multiactions.delay");
+		assert_eq!(children[1].settings["delay"], 25);
+		let delays = instance.multi_action_delays.expect("dual delays");
+		assert_eq!(delays.len(), 1);
+		assert_eq!(delays[0].press_ms, 40);
+		assert_eq!(delays[0].next_ms, 75);
+	}
+
+	#[test]
+	fn migration_maps_multi_action_switch_groups_and_negative_override() {
+		let action: V3Action = serde_json::from_value(serde_json::json!({
+			"Name": "Start/Stop",
+			"UUID": "com.elgato.streamdeck.multiactions.routine2",
+			"Settings": {},
+			"States": [{ "Title": "Start" }, { "Title": "Stop" }],
+			"Actions": [
+				{ "Actions": [
+					{ "Name": "Start", "UUID": "com.test.start", "States": [{}], "OverrideState": -1 }
+				]},
+				{ "Actions": [
+					{ "Name": "Stop 1", "UUID": "com.test.stop1", "States": [{}], "OverrideState": 0 },
+					{ "Name": "Stop 2", "UUID": "com.test.stop2", "States": [{}, {}], "OverrideState": 1 }
+				]}
+			]
+		}))
+		.unwrap();
+
+		let instance = convert_action(&action, "sd-test", "p", 0).expect("switch should convert");
+		assert_eq!(instance.action.uuid, "opendeck.multiaction_switch");
+		let children = instance.children.expect("children");
+		assert_eq!(children.len(), 3);
+		assert_eq!(children.iter().map(|c| c.sequence).collect::<Vec<_>>(), vec![0, 1, 1]);
+		assert_eq!(children[0].override_state, Some(0), "negative OverrideState falls back to 0");
+		assert_eq!(children[2].override_state, Some(1));
+		assert_eq!(
+			children.iter().map(|c| c.context.index).collect::<Vec<_>>(),
+			vec![1, 2, 3],
+			"child contexts must stay unique and separate from the parent"
+		);
+	}
+
+	#[test]
+	fn migration_maps_encoder_infobar_and_touchpoints() {
+		let page: V3Page = serde_json::from_value(serde_json::json!({
+			"Controllers": [
+				{
+					"Type": "Keypad",
+					"Actions": {
+						"0,0": { "Name": "Key", "UUID": "com.test.key", "States": [{}] },
+						"0,2": { "Name": "Touch 1", "UUID": "com.test.touch1", "States": [{}] },
+						"1,2": { "Name": "Touch 2", "UUID": "com.test.touch2", "States": [{}] }
+					}
+				},
+				{
+					"Type": "Encoder",
+					"Actions": {
+						"2,0": {
+							"Name": "Mute Dial",
+							"UUID": "com.test.dial",
+							"States": [{}],
+							"Settings": { "step": 5 }
+						}
+					}
+				},
+				{
+					"Type": "Infobar",
+					"Actions": {
+						"0,0": { "Name": "Now Playing", "UUID": "com.test.infobar", "States": [{}] }
+					}
+				}
+			]
+		}))
+		.unwrap();
+		let mut report = MigrationReport::default();
+		let profile = build_profile(&page, "page", "P", "sd-test", 8, 2, &mut report).unwrap();
+		assert_eq!(profile.keys.len(), 18, "8x2 keys plus 2 touchpoints");
+		assert_eq!(profile.keys[0].as_ref().unwrap().context.position, 0);
+		assert_eq!(profile.keys[16].as_ref().unwrap().action.uuid, "com.test.touch1");
+		assert_eq!(profile.keys[16].as_ref().unwrap().context.controller, "Keypad");
+		assert_eq!(profile.sliders.len(), 3);
+		let dial = profile.sliders[2].as_ref().expect("dial at position 2");
+		assert_eq!(dial.action.uuid, "com.test.dial");
+		assert_eq!(dial.context.controller, "Encoder");
+		assert_eq!(dial.context.position, 2);
+		assert_eq!(dial.settings["step"], 5);
+		let infobar = profile.infobars[0].as_ref().expect("infobar");
+		assert_eq!(infobar.action.uuid, "com.test.infobar");
+		assert_eq!(infobar.context.controller, "Infobar");
+		assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+	}
+
+	#[test]
+	fn migration_maps_random_action() {
+		let action: V3Action = serde_json::from_value(serde_json::json!({
+			"Name": "Random",
+			"UUID": "com.elgato.streamdeck.multiactions.random",
+			"Settings": {},
+			"States": [{}],
+			"Actions": [
+				{ "Actions": [
+					{ "Name": "A", "UUID": "com.test.a", "States": [{}] },
+					{ "Name": "B", "UUID": "com.test.b", "States": [{}] }
+				]},
+				{ "Actions": [] }
+			]
+		}))
+		.unwrap();
+
+		let instance = convert_action(&action, "sd-test", "p", 0).expect("random should convert");
+		assert_eq!(instance.action.uuid, "opendeck.randomaction");
+		assert_eq!(instance.children.unwrap().len(), 2);
 	}
 }

@@ -333,11 +333,9 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     }
 
     if let Some(picture) = &picture {
-        // 图标铺满整个键面。
-        //
-        // Elgato 官方按键就是整块图标 + 底部叠加名称，不是「小图标 + 大片空白」。
-        // 之前按比例缩放看起来像浮在中间，用户明确要求铺满。
-        draw_picture_at(&mut canvas, picture, 100, false);
+        // 图标大小由用户的 image_scale 决定（10%–200%，100% 铺满键面）。
+        let scale = if state.image_scale == 0 { 100 } else { state.image_scale };
+        draw_picture_at(&mut canvas, picture, scale, false);
     }
 
     // 功能键的矢量图标：画在上半部分，给底部标题留位置。
@@ -349,10 +347,14 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
     if draw_title {
         let colour = render::parse_colour(&state.colour).unwrap_or(Rgba([255, 255, 255, 255]));
         let stroke = render::parse_colour(&state.stroke_colour).unwrap_or(Rgba([0, 0, 0, 255]));
+        let align = if picture.is_none() && glyph.is_some() {
+            Align::Bottom
+        } else {
+            Align::from_str(&state.alignment)
+        };
 
-        // 图标铺满时，文字直接叠在图上会看不清。在底部铺一条半透明黑带，
-        // 这是 Elgato 官方处理「有图标 + 有标题」时的做法。
-        if picture.is_some() {
+        // 图标铺满时，只有文字也贴底才铺半透明黑带；top/middle 对齐不铺。
+        if picture.is_some() && matches!(align, Align::Bottom) {
             draw_title_backdrop(&mut canvas);
         }
 
@@ -383,9 +385,8 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
                 colour,
                 stroke_colour: stroke,
                 stroke_px: f32::from(state.stroke_size.0),
-                // 有图标时文字贴底（图标在上、名称在下）；纯文字时按
-                // Elgato 的 alignment 居中。
-                align: if picture.is_some() || glyph.is_some() { Align::Bottom } else { Align::from_str(&state.alignment) },
+                // 用户设置的标题对齐方式（迁移的 Elgato 布局已写入 alignment）。
+                align,
                 bold: state.style.to_lowercase().contains("bold"),
                 underline: state.underline,
                 centre_y: None,
@@ -706,6 +707,9 @@ mod tests {
             current_state: 0,
             settings: serde_json::Value::Null,
             children: None,
+            override_state: None,
+            multi_action_delays: None,
+            sequence: 0,
         }
     }
 
