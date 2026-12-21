@@ -1,6 +1,6 @@
 [package]
 name = "leandeck-gui"
-version = "1.0.9"
+version = "1.0.10"
 description = "LeanDeck native GUI (egui, no webview)"
 authors = ["Team Blackshade"]
 license = "GPL-3.0-or-later"

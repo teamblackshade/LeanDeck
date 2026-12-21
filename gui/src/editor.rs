@@ -409,7 +409,17 @@ impl ActionEditor {
     }
 
     /// 渲染表单。
+    #[cfg(test)]
     pub fn ui(&mut self, ui: &mut egui::Ui) -> EditorOutcome {
+        self.ui_with_bottom_reserve(ui, 0.0)
+    }
+
+    /// 渲染表单，并为调用方在面板底部追加的操作行预留 `reserved_bottom` 高度。
+    ///
+    /// 底部按键设置面板除了「应用 / 放弃」外，还有「测试按下 / 删除此键 /
+    /// 打开插件面板」一行。调用方把这一行的高度传进来，正文滚动区就会少占
+    /// 对应空间，两行按钮始终留在可见区域内。
+    pub fn ui_with_bottom_reserve(&mut self, ui: &mut egui::Ui, reserved_bottom: f32) -> EditorOutcome {
         ui.horizontal(|ui| {
             ui.heading(&self.instance.action.name);
         });
@@ -423,23 +433,13 @@ impl ActionEditor {
         }
         ui.separator();
 
-        // 先量出按钮行要占多高，正文才能把自己限制在剩下的空间里。
-        //
-        // 为什么不用 `TopBottomPanel::bottom(..).show_inside(ui, ..)`：在
-        // `SidePanel` 里调用它时，它拿到的是已经排布过的 `ui`，分配到的底部
-        // 区域会落在这个 `ui` 的可见区之外（实测按钮整行跑到面板下沿以下，
-        // 用户看不到也点不到）。这里改成先算高度、再让正文自己收窄，
-        // 不依赖面板的高度协商。
-        //
-        // 余量：按钮行本身 + 它前后的间距 + `ScrollArea` 的滚动条与内边距。
-        // 实测无 schema 分支（一整块 JSON 文本框）在 `max_height` 收到
-        // `available - 行高 - 间距` 时仍会溢 4px——`ScrollArea` 的滚动条和
-        // 内边距不在 `max_height` 里算。多留 24px 兜底：估小了正文少一行，
-        // 估大了按钮就看不见。
+        // 标题、UUID、说明和分隔线画完后，再按剩余高度给正文滚动区定高。
+        // 不能像旧实现那样在画标题前就算 `body_height`：标题和调用方追加的
+        // 底部操作行都要占高度，不扣掉就会把「应用 / 放弃」挤出面板下沿。
         let action_row_height = ui.spacing().interact_size.y
             + ui.spacing().item_spacing.y * 3.0
             + 24.0;
-        let body_height = (ui.available_height() - action_row_height).max(60.0);
+        let body_height = (ui.available_height() - reserved_bottom.max(0.0) - action_row_height).max(60.0);
 
         let mut changed = false;
 
