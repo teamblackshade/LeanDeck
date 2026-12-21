@@ -124,11 +124,19 @@ impl UiSink for EguiSink {
     }
 
     fn pick_file(&self, title: &str) -> Option<PathBuf> {
-        pick_file_dialog(title, false)
+        pick_file_dialog(title, false, None)
+    }
+
+    fn pick_file_filtered(&self, title: &str, filter: &str) -> Option<PathBuf> {
+        pick_file_dialog(title, false, Some(filter))
+    }
+
+    fn pick_save_file(&self, title: &str, suggested_name: &str, filter: &str) -> Option<PathBuf> {
+        pick_save_dialog(title, suggested_name, filter)
     }
 
     fn pick_directory(&self, title: &str) -> Option<PathBuf> {
-        pick_file_dialog(title, true)
+        pick_file_dialog(title, true, None)
     }
 
     fn wants_events(&self) -> bool {
@@ -141,7 +149,7 @@ impl UiSink for EguiSink {
 ///
 /// 用 `GetOpenFileNameW` 而不是第三方对话框 crate：只在设置页「备份/恢复配置」
 /// 用一次，系统对话框最符合 Windows 用户习惯，也不增加依赖。
-fn pick_file_dialog(title: &str, directory: bool) -> Option<PathBuf> {
+fn pick_file_dialog(title: &str, directory: bool, filter_text: Option<&str>) -> Option<PathBuf> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -182,9 +190,8 @@ fn pick_file_dialog(title: &str, directory: bool) -> Option<PathBuf> {
 
     let mut buffer = vec![0u16; 32768];
     let mut title_w = wide(title);
-    let mut filter: Vec<u16> = "配置备份 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter = filter_text.unwrap_or("配置备份 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0");
+    let mut filter: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -206,7 +213,53 @@ fn pick_file_dialog(title: &str, directory: bool) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn pick_file_dialog(_title: &str, _directory: bool) -> Option<PathBuf> {
+fn pick_file_dialog(_title: &str, _directory: bool, _filter: Option<&str>) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+/// 「另存为」对话框：用于单档 Profile 导出。
+fn pick_save_dialog(title: &str, suggested_name: &str, filter_text: &str) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let mut buffer = vec![0u16; 32768];
+    for (slot, unit) in buffer.iter_mut().zip(suggested_name.encode_utf16()) {
+        *slot = unit;
+    }
+    let mut title_w = wide(title);
+    let mut filter: Vec<u16> = filter_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut default_ext = wide("streamDeckProfile");
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_mut_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title_w.as_mut_ptr();
+    ofn.lpstrDefExt = default_ext.as_mut_ptr();
+    ofn.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+#[cfg(not(windows))]
+fn pick_save_dialog(_title: &str, _suggested_name: &str, _filter: &str) -> Option<PathBuf> {
     None
 }
 

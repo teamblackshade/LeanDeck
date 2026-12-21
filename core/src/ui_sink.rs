@@ -43,6 +43,16 @@ pub trait UiSink: Send + Sync {
         None
     }
 
+    /// 带文件类型过滤的文件选择框。默认退回 [`Self::pick_file`]。
+    fn pick_file_filtered(&self, title: &str, _filter: &str) -> Option<PathBuf> {
+        self.pick_file(title)
+    }
+
+    /// 让 UI 弹一个「另存为」对话框。默认不支持。
+    fn pick_save_file(&self, _title: &str, _suggested_name: &str, _filter: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// 让 UI 弹一个目录选择框（默认不支持）。
     fn pick_directory(&self, _title: &str) -> Option<PathBuf> {
         None

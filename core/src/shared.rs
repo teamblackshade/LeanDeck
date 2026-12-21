@@ -588,7 +588,9 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 				builtin_action("Hotkey", "com.elgato.streamdeck.system.hotkey", "发送键盘组合键"),
 				builtin_action("Text", "com.elgato.streamdeck.system.text", "输入一段文本"),
 				builtin_action("Open", "com.elgato.streamdeck.system.open", "打开文件或目录"),
-				builtin_action("Open Application", "com.elgato.streamdeck.system.openapp", "启动应用"),
+				// 官方 profile 里快捷启动键的标题在底部（图标居中、标题在下），
+				// 不能用 `ActionState::default()` 的 `middle`。
+				builtin_action_bottom_title("Open Application", "com.elgato.streamdeck.system.openapp", "启动应用"),
 				builtin_action("Website", "com.elgato.streamdeck.system.website", "打开网址"),
 				builtin_action("Multimedia", "com.elgato.streamdeck.system.multimedia", "媒体键"),
 				builtin_action("Brightness", "com.elgato.streamdeck.system.keybrightness", "调整设备背光"),
@@ -597,6 +599,8 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 				builtin_action("Back", "com.elgato.streamdeck.profile.backtoparent", "返回上级 profile"),
 				builtin_action("Next Page", "com.elgato.streamdeck.page.next", "下一个 profile"),
 				builtin_action("Previous Page", "com.elgato.streamdeck.page.previous", "上一个 profile"),
+				builtin_action("Go to Page", "com.elgato.streamdeck.page.goto", "跳到页组里的指定页"),
+				builtin_action("Page Indicator", "com.elgato.streamdeck.page.indicator", "显示当前页码"),
 			],
 		},
 	);
@@ -618,6 +622,19 @@ fn builtin_action(name: &str, uuid: &str, tooltip: &str) -> Action {
 	.expect("内置动作清单项格式固定，不会失败")
 }
 
+/// 和 [`builtin_action`] 一样，但标题默认贴在键面底部。
+///
+/// Elgato 官方 profile 里「Open Application」是「图标居中 + 标题在底部」，
+/// 而 [`ActionState::default`] 的 `alignment` 是 `middle`。新建动作直接
+/// 复制默认状态就会把标题画到中间，和官方布局不一致。
+fn builtin_action_bottom_title(name: &str, uuid: &str, tooltip: &str) -> Action {
+	let mut action = builtin_action(name, uuid, tooltip);
+	for state in &mut action.states {
+		state.alignment = "bottom".to_owned();
+	}
+	action
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -628,6 +645,17 @@ mod tests {
 		assert_eq!(action.states.len(), 1);
 		assert_eq!(action.states[0].text, "Open Application");
 		assert!(action.states[0].show);
+	}
+
+	#[test]
+	fn open_application_template_defaults_title_to_bottom() {
+		let action = builtin_action_bottom_title("Open Application", "com.elgato.streamdeck.system.openapp", "启动应用");
+		assert_eq!(action.states[0].alignment, "bottom", "官方布局里快捷启动键标题在底部");
+		assert_eq!(action.states[0].text, "Open Application");
+
+		// 其他内置动作仍然用清单默认值，不受影响。
+		let hotkey = builtin_action("Hotkey", "com.elgato.streamdeck.system.hotkey", "发送键盘组合键");
+		assert_eq!(hotkey.states[0].alignment, ActionState::default().alignment);
 	}
 
 	#[test]

@@ -101,10 +101,12 @@ fn open_app_form_from_settings(settings: &Value) -> OpenAppForm {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
+        // 已运行的应用保持后台，缺省不再切到前台。旧 profile 里显式写下的
+        // `bring_to_front` 仍可读入，不破坏兼容；真正生效的控制在保存和按键处理里。
         bring_to_front: settings
             .get("bring_to_front")
             .and_then(Value::as_bool)
-            .unwrap_or(true),
+            .unwrap_or(false),
         quit_on_long_press: settings
             .get("long_press")
             .and_then(Value::as_str)
@@ -143,10 +145,10 @@ fn write_open_app_form(settings: &mut Value, form: &OpenAppForm) {
     if !derived.is_empty() {
         object.insert("app_name".to_owned(), Value::String(derived));
     }
-    object.insert(
-        "bring_to_front".to_owned(),
-        Value::Bool(form.bring_to_front),
-    );
+    // 保存时一律写 false：旧 profile 里遗留的 `bring_to_front: true` 允许读入，
+    // 但新语义是已运行的应用留在后台，不能把旧的切前台行为再写回去。
+    // `form.bring_to_front` 只用于读旧 profile，不参与写回。
+    object.insert("bring_to_front".to_owned(), Value::Bool(false));
     object.insert(
         "long_press".to_owned(),
         Value::String(if form.quit_on_long_press { "quit" } else { "" }.to_owned()),
@@ -190,7 +192,12 @@ fn open_app_form_ui(ui: &mut egui::Ui, form: &mut OpenAppForm) -> bool {
             ui.end_row();
         });
     ui.add_space(2.0);
-    ui.checkbox(&mut form.bring_to_front, "应用已在运行时切到前台");
+    ui.label(
+        egui::RichText::new("应用已在运行时保持后台，不会切到前台。")
+            .small()
+            .weak(),
+    );
+    ui.add_space(2.0);
     ui.checkbox(&mut form.quit_on_long_press, "长按退出应用");
     before != *form
 }
@@ -629,6 +636,8 @@ impl ActionEditor {
                     .small()
                     .weak(),
                 );
+            } else if self.schema.is_some() {
+                ui.label(egui::RichText::new("内置表单").small().weak());
             } else {
                 ui.label(egui::RichText::new("无 schema").small().weak());
             }
@@ -643,6 +652,13 @@ fn load_schema(
     instance: &ActionInstance,
     plugin_dir: Option<&PathBuf>,
 ) -> (Option<Value>, Option<PathBuf>) {
+    // 内置动作在插件目录里没有 schema；用 core 提供的官方表单子集。
+    if let Some(schema) =
+        leandeck_core::builtin_schema::settings_schema(&instance.action.uuid)
+    {
+        return (Some(schema), None);
+    }
+
     let Some(dir) = plugin_dir else {
         return (None, None);
     };
@@ -780,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn builtin_actions_get_a_form_instead_of_raw_json() {
+        let inst: ActionInstance = serde_json::from_value(serde_json::json!({
+            "action": { "Name": "Go to Page", "UUID": "com.elgato.streamdeck.page.goto", "States": [] },
+            "context": "d.p.Keypad.0.0",
+            "states": [],
+            "current_state": 0,
+            "settings": {}
+        }))
+        .unwrap();
+        let editor = ActionEditor::new(inst, None);
+        let schema = editor.schema.expect("Go to Page 应该有内置表单");
+        assert_eq!(schema["properties"]["PageIndex"]["type"], "integer");
+    }
+
+    #[test]
     fn invalid_json_is_rejected() {
         // 少一个右括号：必须报错，不能返回一个「能用的」值。
         assert!(parse_json_text(r#"{"a": 1"#).is_err());
@@ -845,9 +876,38 @@ mod tests {
         assert_eq!(settings["bundle_id"], r"C:\New\renamed-app.exe");
         assert_eq!(settings["args"], "--new-window");
         assert_eq!(settings["app_name"], "OpenCode");
-        assert_eq!(settings["bring_to_front"], true);
+        assert_eq!(
+            settings["bring_to_front"], false,
+            "表单里残留的 true 不应被保存，保存时一律写 false"
+        );
         assert_eq!(settings["long_press"], "quit");
         assert_eq!(settings["source"], r"C:\Start Menu\App.lnk", "原快捷方式字段应保留");
+    }
+
+    #[test]
+    fn open_app_form_defaults_bring_to_front_to_false() {
+        let form = open_app_form_from_settings(&serde_json::json!({}));
+        assert!(!form.bring_to_front, "缺省应保持后台，不再默认切到前台");
+    }
+
+    #[test]
+    fn open_app_form_reads_legacy_true_but_saves_false() {
+        // 旧 profile 里显式写着 `bring_to_front: true`：读入时不能报错或丢失，
+        // 但保存回去必须改写成 false。
+        let mut settings = serde_json::json!({
+            "exec": r"C:\Old\App.exe",
+            "bring_to_front": true
+        });
+        let mut form = open_app_form_from_settings(&settings);
+        assert!(form.bring_to_front, "旧 profile 的 true 仍应可读");
+        assert_eq!(form.path, r"C:\Old\App.exe");
+
+        form.args = "--flag".into();
+        write_open_app_form(&mut settings, &form);
+
+        assert_eq!(settings["bring_to_front"], false);
+        assert_eq!(settings["args"], "--flag");
+        assert_eq!(settings["exec"], r"C:\Old\App.exe");
     }
 
     #[test]

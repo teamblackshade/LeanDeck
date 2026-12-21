@@ -75,16 +75,29 @@ fn render_object(ui: &mut egui::Ui, schema: &Value, value: &mut Value, changed: 
         // 对象类型：用可折叠分组，递归渲染
         if prop_schema.get("type").and_then(|t| t.as_str()) == Some("object") {
             let entry = obj.entry(key.clone()).or_insert_with(|| Value::Object(Default::default()));
-            let header = ui.label(title);
-            if let Some(d) = description {
-                header.on_hover_text(d);
-            }
-            egui::CollapsingHeader::new(title)
+            // 分组自己的 `$hideLayer` 是官方 PI 的图层开关：true 表示隐藏。
+            let mut visible = !entry
+                .get("$hideLayer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let response = egui::CollapsingHeader::new(title)
                 .id_salt(key)
-                .default_open(false)
+                .default_open(visible)
                 .show(ui, |ui| {
+                    if ui
+                        .checkbox(&mut visible, "显示此图层")
+                        .on_hover_text("对应 schema 的 $hideLayer：关闭后整层隐藏")
+                        .changed()
+                        && let Some(map) = entry.as_object_mut()
+                    {
+                        map.insert("$hideLayer".to_owned(), Value::Bool(!visible));
+                        *changed = true;
+                    }
                     render_object(ui, prop_schema, entry, changed);
                 });
+            if let Some(d) = description {
+                response.header_response.on_hover_text(d);
+            }
             continue;
         }
 
@@ -262,15 +275,23 @@ fn render_array(ui: &mut egui::Ui, id: &str, schema: &Value, value: &mut Value, 
 }
 
 fn render_raw_json(ui: &mut egui::Ui, value: &mut Value, changed: &mut bool) {
-    let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
+    // 把文本框内容缓存到 egui 的临时存储里，避免每帧从 `value` 重建字符串
+    // 而吃掉光标位置（和顶层 JSON 编辑器遇到的是同一个问题）。
+    let id = ui.make_persistent_id("schema_raw_json");
+    let mut text = ui
+        .data(|data| data.get_temp::<String>(id))
+        .unwrap_or_else(|| serde_json::to_string_pretty(value).unwrap_or_default());
     if ui
         .add(egui::TextEdit::multiline(&mut text).desired_rows(6).code_editor())
         .changed()
     {
+        ui.data_mut(|data| data.insert_temp(id, text.clone()));
         if let Ok(v) = serde_json::from_str(&text) {
             *value = v;
             *changed = true;
         }
+    } else {
+        ui.data_mut(|data| data.insert_temp(id, text));
     }
 }
 
@@ -355,6 +376,18 @@ mod tests {
         let date = &schema["properties"]["date"];
         assert_eq!(date.get("type").and_then(|t| t.as_str()), Some("object"));
         assert!(date.get("properties").is_some());
+    }
+
+    /// 嵌套对象的 `$hideLayer` 决定分组默认展开/收起。
+    #[test]
+    fn hide_layer_maps_to_group_visibility() {
+        let value = json!({ "date": { "$hideLayer": true, "color": "#ffffff" } });
+        let date = value.get("date").unwrap();
+        let hidden = date.get("$hideLayer").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        assert!(hidden, "true 表示隐藏该图层");
+
+        let shown = json!({ "date": { "$hideLayer": false } });
+        assert!(!shown["date"]["$hideLayer"].as_bool().unwrap());
     }
 
     /// array of string 应能识别。

@@ -101,6 +101,21 @@ pub async fn execute(instance: &crate::shared::ActionInstance) -> anyhow::Result
 			crate::events::frontend::profiles::switch_page(instance.context.device.clone(), -1).await?;
 			Ok(true)
 		}
+		"com.elgato.streamdeck.page.goto" => {
+			// 官方 `PageIndex` 是 0 基；越界时给出提示而不是静默跳转。
+			let index = settings
+				.get("PageIndex")
+				.and_then(crate::page_nav::parse_page_index)
+				.ok_or_else(|| anyhow::anyhow!("Go to Page 没有设置 PageIndex"))?;
+			match crate::events::frontend::profiles::goto_page(instance.context.device.clone(), index).await {
+				Ok(()) => Ok(true),
+				Err(error) => {
+					log::warn!("Go to Page 失败（PageIndex {index}）: {error}");
+					Ok(true)
+				}
+			}
+		}
+		"com.elgato.streamdeck.page.indicator" => Ok(true),
 		_ => Ok(false),
 	}
 }
@@ -441,11 +456,9 @@ fn shortcut_target(_path: &str) -> Option<String> {
 
 /// 处理一次「打开应用」按键。
 ///
-/// - 短按：应用没启动就启动；已在运行就切到前台并给焦点
-///   （settings 里的 `bring_to_front`，Elgato 默认开启）
+/// - 短按：应用没启动就启动；**已经在运行就什么都不做**
+///   （用户要求：重复按不能把应用抢到前台）
 /// - 长按：强制退出该应用（settings 里的 `long_press: "quit"`）
-///
-/// 这两个行为是 Elgato 官方按键的默认交互，用户每天都用。
 pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool) -> anyhow::Result<()> {
 	let settings = &instance.settings;
 	let Some(path) = resolve_open_app_path(settings) else {
@@ -470,17 +483,24 @@ pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool
 		return Ok(());
 	}
 
-	// 短按：已经在跑就切前台，否则启动。
-	if crate::app_running::is_running(path) {
-		let bring_to_front = settings.get("bring_to_front").and_then(|v| v.as_bool()).unwrap_or(true);
-		if bring_to_front && crate::app_window::activate(path) {
-			return Ok(());
-		}
-		// 切前台失败（窗口还没建好等）就退回「再启动一次」，
-		// 对多数应用相当于把自己唤到前台。
+	// 短按：已经在运行就保持原样，不切前台也不重复启动。
+	//
+	// Elgato 的默认行为是「切到前台」，但用户明确要求按键只负责启动：
+	// 应用已经开着时再按一下应该没有任何反应，否则正在用的窗口会被抢走。
+	if !short_press_should_launch(crate::app_running::is_running(path)) {
+		log::debug!("短按启动：{path} 已经在运行，保持现状");
+		return Ok(());
 	}
 
 	open_app(settings)
+}
+
+/// 短按是否应该真的启动应用。
+///
+/// 纯函数，便于测试：只有「没在运行」才启动。已经在运行时按用户要求
+/// 什么都不做（不 `activate`、不重复 `spawn`）。
+fn short_press_should_launch(already_running: bool) -> bool {
+	!already_running
 }
 
 fn open_app(settings: &serde_json::Value) -> anyhow::Result<()> {
@@ -582,24 +602,69 @@ async fn brightness_key(context: &ActionContext, settings: &serde_json::Value) -
 // ─────────────────────────── Profile / 页面导航 ───────────────────────────
 
 async fn open_child_profile(context: &ActionContext, settings: &serde_json::Value) -> anyhow::Result<()> {
-	let Some(uuid) = settings.get("ProfileUUID").and_then(|v| v.as_str()) else {
+	let Some((device, profile, page_index)) = resolve_switch_profile(settings, &context.device) else {
 		return Ok(());
 	};
-	let uuid = strip_quotes(uuid);
-	if uuid.is_empty() {
-		return Ok(());
-	}
 
 	// 必须走 navigate_to_profile 而不是 set_selected_profile：
 	// 前者会把当前 profile 压进导航栈，子页里的「返回上级」才能工作。
-	crate::events::frontend::profiles::navigate_to_profile(context.device.clone(), uuid.to_owned()).await?;
+	crate::events::frontend::profiles::navigate_to_profile(device.clone(), profile).await?;
+	// 官方「Switch Profile」可以同时指定 PageIndex（0 基）。
+	if let Some(page_index) = page_index {
+		let _ = crate::events::frontend::profiles::goto_page(device, page_index).await;
+	}
 	Ok(())
+}
+
+/// 解析 Switch Profile / Create Folder 的目标。
+///
+/// 官方 settings：`ProfileUUID` 必填；`DeviceUUID` 为空表示当前设备
+/// （跨设备切换时指定另一台设备的 id）；`PageIndex` 可选，0 基。
+fn resolve_switch_profile(settings: &serde_json::Value, current_device: &str) -> Option<(String, String, Option<usize>)> {
+	let profile = settings.get("ProfileUUID").and_then(|value| value.as_str()).map(strip_quotes)?;
+	if profile.is_empty() {
+		return None;
+	}
+	let configured_device = settings
+		.get("DeviceUUID")
+		.or_else(|| settings.get("device"))
+		.and_then(|value| value.as_str())
+		.map(strip_quotes)
+		.filter(|device| !device.is_empty());
+	let device = match configured_device {
+		Some(device) if crate::shared::DEVICES.contains_key(device) => device.to_owned(),
+		_ => current_device.to_owned(),
+	};
+	let page_index = settings.get("PageIndex").and_then(crate::page_nav::parse_page_index);
+	Some((device, profile.to_owned(), page_index))
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[test]
+	fn switch_profile_resolves_current_device_and_page_index() {
+		let settings = json!({ "ProfileUUID": "\"Folder\"", "DeviceUUID": "", "PageIndex": 2 });
+		let (device, profile, page) = resolve_switch_profile(&settings, "sd-current").unwrap();
+		assert_eq!(device, "sd-current");
+		assert_eq!(profile, "Folder");
+		assert_eq!(page, Some(2));
+	}
+
+	#[test]
+	fn switch_profile_ignores_unknown_device() {
+		let settings = json!({ "ProfileUUID": "Folder", "DeviceUUID": "sd-missing" });
+		let (device, _, _) = resolve_switch_profile(&settings, "sd-current").unwrap();
+		assert_eq!(device, "sd-current");
+	}
+
+	#[test]
+	fn switch_profile_requires_a_target() {
+		assert!(resolve_switch_profile(&json!({}), "sd-current").is_none());
+		assert!(resolve_switch_profile(&json!({ "ProfileUUID": "" }), "sd-current").is_none());
+	}
 
 	#[test]
 	fn open_app_prefers_an_existing_later_executable_field() {
@@ -716,6 +781,72 @@ mod tests {
 		assert_eq!(delay_child_ms(&serde_json::json!({ "delay": 3000 })), 3000);
 		assert_eq!(delay_child_ms(&serde_json::json!({ "Delay": 1500 })), 1500);
 		assert_eq!(delay_child_ms(&serde_json::json!({})), 0);
+	}
+
+	#[test]
+	fn short_press_only_launches_when_app_is_not_running() {
+		assert!(short_press_should_launch(false), "没在运行才启动");
+		assert!(
+			!short_press_should_launch(true),
+			"已经在运行时必须什么都不做：不切前台、不重复启动"
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn short_press_on_running_app_does_not_spawn_another_process() {
+		// 用测试进程自己的 exe 当目标：它必然在运行。短按必须直接返回，
+		// 不能再 spawn 一个副本。
+		let exe = std::env::current_exe().expect("current exe");
+		let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+		let instance = crate::shared::ActionInstance {
+			action: crate::shared::Action {
+				name: "Open Application".to_owned(),
+				uuid: "com.elgato.streamdeck.system.openapp".to_owned(),
+				plugin: "com.elgato.streamdeck.system".to_owned(),
+				tooltip: String::new(),
+				icon: String::new(),
+				disable_automatic_states: false,
+				visible_in_action_list: true,
+				supported_in_multi_actions: true,
+				property_inspector: String::new(),
+				controllers: vec!["Keypad".to_owned()],
+				encoder: None,
+				states: vec![crate::shared::ActionState::default()],
+			},
+			context: crate::shared::ActionContext {
+				device: "sd-test".to_owned(),
+				profile: "P".to_owned(),
+				controller: "Keypad".to_owned(),
+				position: 0,
+				index: 0,
+			},
+			states: vec![crate::shared::ActionState::default()],
+			current_state: 0,
+			settings: serde_json::json!({ "exec": exe.to_string_lossy(), "bring_to_front": true }),
+			children: None,
+			override_state: None,
+			multi_action_delays: None,
+			sequence: 0,
+		};
+
+		let before = count_processes(&name);
+		open_app_press(&instance, false).expect("短按应直接返回");
+		std::thread::sleep(std::time::Duration::from_millis(400));
+		let after = count_processes(&name);
+		assert_eq!(
+			before, after,
+			"应用已在运行时短按不能再启动副本（before={before} after={after}）"
+		);
+	}
+
+	#[cfg(windows)]
+	fn count_processes(name: &str) -> usize {
+		let mut system = sysinfo::System::new_with_specifics(
+			sysinfo::RefreshKind::nothing().with_processes(sysinfo::ProcessRefreshKind::nothing()),
+		);
+		system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+		system.processes_by_exact_name(name.as_ref()).count()
 	}
 
 	#[cfg(windows)]

@@ -121,6 +121,13 @@ fn render_signature(instance: &ActionInstance) -> String {
 
     let _ = write!(sig, "{}|{}|", instance.action.uuid, instance.current_state);
 
+    // Page Indicator 显示的是页组位置，页码变化必须让签名变化。
+    if instance.action.uuid == "com.elgato.streamdeck.page.indicator" {
+        let (current, total) = crate::events::frontend::profiles::remembered_page_number(&instance.context.device)
+            .unwrap_or((1, 1));
+        let _ = write!(sig, "page|{current}/{total}|");
+    }
+
     if let Some(state) = instance
         .states
         .get(instance.current_state as usize)
@@ -270,6 +277,11 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
         return Some(render_clock(instance));
     }
 
+    // 官方 Page Indicator：键面显示当前页码（1/3），不需要配置。
+    if instance.action.uuid == "com.elgato.streamdeck.page.indicator" {
+        return Some(render_page_indicator(instance));
+    }
+
     // 没有图片时，如果是「打开应用」动作，从 exe/lnk 里提取系统图标。
     //
     // Elgato 官方按键显示的是应用图标 + 名称，图标是运行时从系统取的，
@@ -349,6 +361,10 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
         let stroke = render::parse_colour(&state.stroke_colour).unwrap_or(Rgba([0, 0, 0, 255]));
         let align = if picture.is_none() && glyph.is_some() {
             Align::Bottom
+        } else if is_launch_action(instance) {
+            // 快捷启动键：官方布局是「图标居中 + 标题贴底」。老数据/旧默认值
+            // 存的 `middle` 要按底部画，显式的 `top` 才保留。
+            launch_title_align(&state.alignment)
         } else {
             Align::from_str(&state.alignment)
         };
@@ -410,12 +426,31 @@ pub fn render_canvas(instance: &ActionInstance) -> Option<RgbaImage> {
 
 /// 取出「打开应用」动作的当前启动路径，供图标和绿点共用。
 fn launch_path(instance: &ActionInstance) -> Option<String> {
-    let uuid = instance.action.uuid.as_str();
-    if !(uuid.ends_with("system.openapp") || uuid.ends_with("system.open") || uuid.ends_with("system.website")) {
+    if !is_launch_action(instance) {
         return None;
     }
 
     crate::builtin_actions::resolve_open_app_path(&instance.settings)
+}
+
+/// 这个动作是否属于「启动类」（打开应用 / 打开文件 / 打开网址）。
+///
+/// 这些键在官方软件里都是「图标居中 + 标题贴底」的布局。
+fn is_launch_action(instance: &ActionInstance) -> bool {
+    let uuid = instance.action.uuid.as_str();
+    uuid.ends_with("system.openapp") || uuid.ends_with("system.open") || uuid.ends_with("system.website")
+}
+
+/// 启动类动作的标题对齐方式。
+///
+/// Elgato 官方布局把标题放在键面底部，而旧数据（以及 `ActionState::default`）
+/// 里存的是 `middle`。两者无法区分，所以这里把空值 / `middle` / `bottom`
+/// 一律当底部处理，只有显式的 `top` 保留为顶部。
+fn launch_title_align(alignment: &str) -> Align {
+    match alignment.trim().to_lowercase().as_str() {
+        "top" => Align::Top,
+        _ => Align::Bottom,
+    }
 }
 
 /// 按键上实际显示的标题。
@@ -465,6 +500,45 @@ fn draw_title_backdrop(canvas: &mut RgbaImage) {
 /// 这个动作是不是时钟。
 fn is_clock(instance: &ActionInstance) -> bool {
     instance.action.uuid == "com.elgato.clocks.action" || instance.action.uuid == "opendeck.clock"
+}
+
+/// `Page Indicator`：深灰键面 + 居中页码（`1/3`）。
+///
+/// 官方帮助中心说明它「显示当前 profile 的页码，无需配置」，所以这里不读
+/// 用户标题，直接用页组位置。没有页组信息时显示 `1/1`。
+fn render_page_indicator(instance: &ActionInstance) -> RgbaImage {
+    let mut canvas = RgbaImage::new(render::KEY_SIZE, render::KEY_SIZE);
+    for pixel in canvas.pixels_mut() {
+        *pixel = DEFAULT_KEY_BACKGROUND;
+    }
+
+    let (current, total) = crate::events::frontend::profiles::remembered_page_number(&instance.context.device)
+        .unwrap_or((1, 1));
+    let title = format!("{current}/{total}");
+
+    let padding = render::KEY_SIZE as f32 * 0.08;
+    let max_width = render::KEY_SIZE as f32 - padding * 2.0;
+    let mut px = render::KEY_SIZE as f32 * 0.42;
+    while px > 8.0 && render::measure_text(&title, px) > max_width {
+        px *= 0.92;
+    }
+
+    render::draw_text(
+        &mut canvas,
+        &TextSpec {
+            text: &title,
+            px,
+            colour: Rgba([236, 242, 250, 255]),
+            stroke_colour: Rgba([0, 0, 0, 255]),
+            stroke_px: 0.0,
+            align: Align::Middle,
+            bold: true,
+            underline: false,
+            centre_y: None,
+            centre_x: None,
+        },
+    );
+    canvas
 }
 
 /// 把时钟画成键面图。
@@ -841,5 +915,77 @@ mod tests {
 
         state.text = "我的应用".to_owned();
         assert_eq!(display_title(&inst, &state), "我的应用");
+    }
+
+    /// 快捷启动键的标题对齐：老数据里的 `middle` / 空值都按底部画，
+    /// 只有显式的 `top` 保留。
+    #[test]
+    fn launch_action_title_defaults_to_bottom() {
+        assert_eq!(launch_title_align("middle"), Align::Bottom);
+        assert_eq!(launch_title_align(""), Align::Bottom);
+        assert_eq!(launch_title_align("bottom"), Align::Bottom);
+        assert_eq!(launch_title_align("Bottom"), Align::Bottom);
+        assert_eq!(launch_title_align("top"), Align::Top);
+        assert_eq!(launch_title_align("Top"), Align::Top);
+    }
+
+    #[test]
+    fn launch_action_detection_covers_launch_uuids() {
+        let mut inst = instance_with(ActionState::default());
+        for uuid in [
+            "com.elgato.streamdeck.system.openapp",
+            "com.elgato.streamdeck.system.open",
+            "com.elgato.streamdeck.system.website",
+        ] {
+            inst.action.uuid = uuid.to_owned();
+            assert!(is_launch_action(&inst), "{uuid} 应算启动类动作");
+        }
+        inst.action.uuid = "com.elgato.streamdeck.system.hotkey".to_owned();
+        assert!(!is_launch_action(&inst));
+    }
+
+    /// openapp 状态里存的是旧默认值 `middle` 时，标题像素要和显式 `bottom`
+    /// 完全一致（即渲染层确实按底部画），而不是居中。
+    #[test]
+    fn page_indicator_renders_without_settings() {
+        let mut inst = instance_with(ActionState {
+            background_colour: "#000000".to_owned(),
+            ..Default::default()
+        });
+        inst.action.uuid = "com.elgato.streamdeck.page.indicator".to_owned();
+        inst.states[0].text.clear();
+        let canvas = render_canvas(&inst).expect("page indicator always renders");
+        assert_eq!(canvas.dimensions(), (144, 144));
+    }
+
+    #[test]
+    fn open_app_with_legacy_middle_alignment_renders_like_bottom() {
+        let base = ActionState {
+            show: true,
+            text: "OpenCode".to_owned(),
+            colour: "#ffffff".to_owned(),
+            background_colour: "#1e88e5".to_owned(),
+            size: crate::shared::FontSize(12),
+            alignment: "middle".to_owned(),
+            ..Default::default()
+        };
+        let mut legacy = instance_with(base.clone());
+        legacy.action.uuid = "com.elgato.streamdeck.system.openapp".to_owned();
+
+        let mut bottom_state = base.clone();
+        bottom_state.alignment = "bottom".to_owned();
+        let mut bottom = instance_with(bottom_state);
+        bottom.action.uuid = "com.elgato.streamdeck.system.openapp".to_owned();
+
+        assert_eq!(
+            render_canvas(&legacy),
+            render_canvas(&bottom),
+            "openapp 的 middle 应回退成底部标题"
+        );
+
+        // 对照：非启动类动作仍然尊重 middle。
+        let mut plain = instance_with(base);
+        plain.action.uuid = "test.action".to_owned();
+        assert_ne!(render_canvas(&plain), render_canvas(&bottom));
     }
 }

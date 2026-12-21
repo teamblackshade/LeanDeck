@@ -59,6 +59,8 @@ enum DragPayload {
     LibraryAction { uuid: String },
     Key { from: usize },
     Aux { controller: String, from: usize },
+    /// 多动作 / 切换动作面板里的子动作行（下标），拖到另一行上重排顺序。
+    Child { index: usize },
 }
 
 /// 键格在当帧收到的交互结果。
@@ -224,6 +226,8 @@ struct PendingReplace {
 enum ParentEditOp {
     Add(String),
     Remove(leandeck_core::shared::ActionContext),
+    /// 多选后一次性删除多个子动作（按 context 唯一标识）。
+    RemoveMany(Vec<leandeck_core::shared::ActionContext>),
     Move { from: usize, to: usize },
     SetDelays {
         index: usize,
@@ -281,6 +285,133 @@ fn child_delay_display(parent: &ActionInstance, index: usize) -> leandeck_core::
     leandeck_core::multi_action::child_delay(parent, index)
 }
 
+/// 子动作行点击后的多选状态更新：Ctrl 切换、Shift 从锚点连选、普通点击单选。
+fn update_child_selection(
+    selected: &mut std::collections::BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    index: usize,
+    ctrl: bool,
+    shift: bool,
+) {
+    if ctrl {
+        if !selected.remove(&index) {
+            selected.insert(index);
+        }
+        *anchor = Some(index);
+    } else if shift {
+        let anchor = match *anchor {
+            Some(anchor) => anchor,
+            None => {
+                *anchor = Some(index);
+                index
+            }
+        };
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        selected.clear();
+        for i in lo..=hi {
+            selected.insert(i);
+        }
+    } else {
+        selected.clear();
+        selected.insert(index);
+        *anchor = Some(index);
+    }
+}
+
+/// 把子动作行拖到另一行上：拖回原位不产生操作；否则交给 core 的 Move（remove + insert）。
+fn child_drop_reorder(from: usize, to: usize) -> Option<(usize, usize)> {
+    (from != to).then_some((from, to))
+}
+
+/// 子动作（`index != 0`）所属父组合的上下文；顶层动作返回 None。
+fn parent_context_of(context: &leandeck_core::shared::ActionContext) -> Option<leandeck_core::shared::ActionContext> {
+    (context.index != 0).then(|| {
+        let mut parent = context.clone();
+        parent.index = 0;
+        parent
+    })
+}
+
+/// 画一个可拖动 / 可点击选择的子动作行，返回覆盖整行的响应（用于拖放与点击）。
+///
+/// 行的交互部件注册在内容之前（`scope_builder` 的 sense 背景），所以行内的
+/// 编辑 / 删除 / 上下移按钮和 DragValue 仍然在它上面，能正常拿到点击和拖动。
+fn child_row_scope<R>(
+    ui: &mut egui::Ui,
+    index: usize,
+    selected: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::Response {
+    let frame = if selected {
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(40, 62, 96))
+            .stroke(egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgb(96, 148, 220),
+            ))
+    } else {
+        egui::Frame::group(ui.style())
+    };
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("ma_child_row", index))
+            // 不要 FOCUSABLE：行拿到焦点会让 `wants_keyboard_input()` 为真，
+            // 之后的 Delete 快捷键就删不掉所选子动作了。
+            .sense(egui::Sense::CLICK | egui::Sense::DRAG),
+        |ui| {
+            frame.show(ui, |ui| {
+                // 撑满面板宽度，整行都能点选 / 拖动 / 当放置目标。
+                ui.set_min_width(ui.available_width());
+                add_contents(ui);
+            });
+        },
+    )
+    .response
+}
+
+/// 处理子动作行这一帧的拖放：整行是拖动源也是放置目标。
+///
+/// 返回这一帧产生的编辑操作：拖到别的行上重排；动作库动作拖到行上则追加子动作。
+fn child_row_dnd(
+    ui: &egui::Ui,
+    row_resp: &egui::Response,
+    index: usize,
+) -> Option<ParentEditOp> {
+    row_resp.dnd_set_drag_payload(DragPayload::Child { index });
+    let hovered_payload = row_resp.dnd_hover_payload::<DragPayload>();
+    let hovering_child = matches!(
+        hovered_payload.as_deref(),
+        Some(DragPayload::Child { index: from }) if *from != index
+    );
+    // 动作库动作落在这一行上 = 追加子动作；也给同样的高亮，提示这是放置目标。
+    let hovering_library = matches!(
+        hovered_payload.as_deref(),
+        Some(DragPayload::LibraryAction { .. })
+    );
+    if hovering_child || hovering_library {
+        ui.painter().rect_stroke(
+            row_resp.rect,
+            4.0,
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 180, 255)),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if row_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    let payload = row_resp.dnd_release_payload::<DragPayload>()?;
+    match &*payload {
+        DragPayload::Child { index: from } => child_drop_reorder(*from, index)
+            .map(|(from, to)| ParentEditOp::Move { from, to }),
+        DragPayload::LibraryAction { uuid } => Some(ParentEditOp::Add(uuid.clone())),
+        DragPayload::Key { .. } | DragPayload::Aux { .. } => None,
+    }
+}
+
 pub struct LeanDeckApp {
     rx: Receiver<UiEvent>,
     visible: Arc<AtomicBool>,
@@ -315,8 +446,17 @@ pub struct LeanDeckApp {
 
     editor: Option<ActionEditor>,
 
+    /// 多动作子动作列表里被选中的行下标（普通点击单选、Ctrl+点击切换、Shift 连选）。
+    multi_children_selected: std::collections::BTreeSet<usize>,
+    /// Shift 连选的锚点（最近一次普通 / Ctrl 点击的行）。
+    multi_children_anchor: Option<usize>,
+    /// 上面两个字段所属的父动作上下文；换了父动作就清空，避免下标错位。
+    multi_children_parent: Option<leandeck_core::shared::ActionContext>,
+
     status: String,
     status_is_error: bool,
+    /// 状态消息出现时间；超过 8 秒自动消失，避免旧提示一直挂在顶栏。
+    status_at: Option<std::time::Instant>,
 
     /// 键面纹理缓存：`设备.页.控制器.位置.子序号` → (内容签名, 纹理)。
     ///
@@ -344,6 +484,13 @@ pub struct LeanDeckApp {
     pending_replace: Option<PendingReplace>,
     /// 设置页点了「恢复配置」，等用户确认。
     confirm_restore: bool,
+
+    /// 应用联动 profile 编辑窗口是否打开。
+    smart_profiles_open: bool,
+    /// 应用联动 profile 的本地副本（保存时整体写回）。
+    smart_profiles: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    /// 最近观察到的前台应用（来自 core 的 `applications` 事件）。
+    observed_applications: Vec<String>,
 
     /// 主窗口句柄。托盘图标挂在这个窗口上。
     hwnd: Option<isize>,
@@ -393,8 +540,12 @@ impl LeanDeckApp {
             plugins: Vec::new(),
             settings: Settings::default(),
             editor: None,
+            multi_children_selected: std::collections::BTreeSet::new(),
+            multi_children_anchor: None,
+            multi_children_parent: None,
             status: String::new(),
             status_is_error: false,
+            status_at: None,
             textures: HashMap::new(),
             brand: None,
             new_profile_name: String::new(),
@@ -407,6 +558,9 @@ impl LeanDeckApp {
             confirm_delete: None,
             pending_replace: None,
             confirm_restore: false,
+            smart_profiles_open: false,
+            smart_profiles: Default::default(),
+            observed_applications: Vec::new(),
             hwnd: None,
             tray_ok: false,
             quitting: false,
@@ -418,11 +572,13 @@ impl LeanDeckApp {
     fn note(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_is_error = false;
+        self.status_at = Some(std::time::Instant::now());
     }
 
     fn error(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_is_error = true;
+        self.status_at = Some(std::time::Instant::now());
     }
 
     // ─────────────────────────── 数据加载 ───────────────────────────
@@ -762,6 +918,16 @@ impl LeanDeckApp {
                     dirty = true;
                     reload_profiles = true;
                 }
+                "applications" => {
+                    // core 观察到的前台应用列表（用于 Smart Profile 编辑）。
+                    if let Some(list) = ev.payload.as_array() {
+                        self.observed_applications = list
+                            .iter()
+                            .filter_map(|value| value.as_str())
+                            .map(|value| value.to_owned())
+                            .collect();
+                    }
+                }
                 "profiles" | "rerender_images" | "plugin_reloaded" => {
                     dirty = true;
                     reload_profiles = true;
@@ -930,17 +1096,41 @@ impl LeanDeckApp {
                         .as_ref()
                         .map(|p| p.id.clone())
                         .unwrap_or_else(|| "无 profile".to_owned());
-                    let profiles = self.profiles.clone();
+                    let mut profiles = self.profiles.clone();
                     let mut picked = None;
+                    // 页组外的 profile（文件夹子页、单独导入的 profile）也要能选到，
+                    // 否则进过文件夹后从顶栏下拉回不去。
+                    let mut grouped: Vec<String> = self.page_group.clone();
+                    grouped.retain(|page| profiles.contains(page));
+                    for page in &grouped {
+                        profiles.retain(|item| item != page);
+                    }
+                    let ungrouped = profiles;
                     egui::ComboBox::from_id_salt("profile_picker")
                         .selected_text(profile_text)
                         .width(160.0)
                         .show_ui(ui, |ui| {
-                            for p in &profiles {
-                                let selected =
-                                    self.profile.as_ref().map(|x| &x.id) == Some(p);
-                                if ui.selectable_label(selected, p).clicked() {
-                                    picked = Some(p.clone());
+                            if !grouped.is_empty() {
+                                ui.label(egui::RichText::new("当前页组").small().strong());
+                                for p in &grouped {
+                                    let selected =
+                                        self.profile.as_ref().map(|x| &x.id) == Some(p);
+                                    if ui.selectable_label(selected, p).clicked() {
+                                        picked = Some(p.clone());
+                                    }
+                                }
+                            }
+                            if !ungrouped.is_empty() {
+                                if !grouped.is_empty() {
+                                    ui.separator();
+                                }
+                                ui.label(egui::RichText::new("其他 Profile").small().strong());
+                                for p in &ungrouped {
+                                    let selected =
+                                        self.profile.as_ref().map(|x| &x.id) == Some(p);
+                                    if ui.selectable_label(selected, p).clicked() {
+                                        picked = Some(p.clone());
+                                    }
                                 }
                             }
                         });
@@ -1114,15 +1304,27 @@ impl LeanDeckApp {
             });
 
             // 状态反馈：不单独占一条底栏，官方截图底部只有居中提示。
-            // 放在顶栏设备/页之后，够显眼也不抢布局。
+            // 放在顶栏设备/页之后，够显眼也不抢布局。8 秒后自动消失，
+            // 点一下也能立即关掉，避免旧提示一直挂着。
             ui.add_space(14.0);
+            let status_expired = self
+                .status_at
+                .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(8));
+            if status_expired {
+                self.status.clear();
+                self.status_at = None;
+            }
             if !self.status.is_empty() {
                 let color = if self.status_is_error {
                     egui::Color32::from_rgb(230, 120, 110)
                 } else {
                     egui::Color32::from_rgb(140, 190, 140)
                 };
-                ui.label(egui::RichText::new(&self.status).small().color(color));
+                let response = ui.label(egui::RichText::new(&self.status).small().color(color));
+                if response.clicked() {
+                    self.status.clear();
+                    self.status_at = None;
+                }
             }
 
             // 右侧工具：菜单在最右，依次是搜索、设置。
@@ -1137,6 +1339,16 @@ impl LeanDeckApp {
                         ui.close();
                         self.tab = Tab::Settings;
                     }
+                    ui.separator();
+                    if ui.button("导出当前 Profile…").clicked() {
+                        ui.close();
+                        self.export_current_profile();
+                    }
+                    if ui.button("导入 Profile…").clicked() {
+                        ui.close();
+                        self.import_profile();
+                    }
+                    ui.separator();
                     if let Some(current) = self.profile.as_ref().map(|p| p.id.clone()) {
                         if ui.button("删除当前页…").clicked() {
                             ui.close();
@@ -1816,6 +2028,10 @@ impl LeanDeckApp {
     }
 
     fn open_editor_context(&mut self, context: &leandeck_core::shared::ActionContext) {
+        // 换编辑器（包括编辑子动作后返回组合、编辑后重开父动作）都丢掉子动作多选，
+        // 避免旧下标落到别的子动作上。
+        self.multi_children_selected.clear();
+        self.multi_children_anchor = None;
         let Some(profile) = self.profile.clone() else {
             return;
         };
@@ -1947,7 +2163,7 @@ impl LeanDeckApp {
                 self.place_action_at(&uuid, idx);
             }
             DragPayload::Key { from } => self.move_key_slot(from, idx),
-            DragPayload::Aux { .. } => {}
+            DragPayload::Aux { .. } | DragPayload::Child { .. } => {}
         }
     }
 
@@ -2324,16 +2540,20 @@ impl LeanDeckApp {
         {
             self.paste_to_context(target);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-            && let Some(selected) = selected_ctx.clone()
-        {
-            let context = self
-                .profile
-                .as_ref()
-                .and_then(|profile| slot_instance(profile, &selected.controller, selected.position as usize))
-                .map(|inst| inst.context.clone());
-            if let Some(context) = context {
-                self.delete_context(context);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            // 多动作面板里选中了子动作时，Delete 只删所选子动作，不删整个键。
+            if self.delete_selected_children() {
+                return;
+            }
+            if let Some(selected) = selected_ctx.clone() {
+                let context = self
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| slot_instance(profile, &selected.controller, selected.position as usize))
+                    .map(|inst| inst.context.clone());
+                if let Some(context) = context {
+                    self.delete_context(context);
+                }
             }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
@@ -2371,9 +2591,280 @@ impl LeanDeckApp {
         }
     }
 
+    /// 导出当前 profile 为单档 `.streamDeckProfile`（官方单档导出）。
+    fn export_current_profile(&mut self) {
+        let Some(profile) = self.profile.clone() else {
+            self.error("当前没有可导出的 Profile");
+            return;
+        };
+        // 导出前先落盘，避免导出的是旧的 stale 快照。
+        let rt = crate::rt().clone();
+        if let Some(device) = self.selected_device.clone() {
+            let _ = rt.block_on(async {
+                leandeck_core::store::profiles::save_profile_now(
+                    &device,
+                    &mut leandeck_core::store::profiles::acquire_locks_mut().await,
+                )
+                .await
+            });
+        }
+        let safe_name: String = profile
+            .id
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let Some(path) = leandeck_core::ui_sink::ui().pick_save_file(
+            "导出 Profile",
+            &format!("{safe_name}.streamDeckProfile"),
+            "Stream Deck Profile (*.streamDeckProfile)\0*.streamDeckProfile\0所有文件 (*.*)\0*.*\0",
+        ) else {
+            return;
+        };
+        match leandeck_core::profile_archive::export_profile_archive(&profile, &path) {
+            Ok(()) => self.note(format!("已导出 {}", path.display())),
+            Err(error) => self.error(format!("导出失败: {error}")),
+        }
+    }
+
+    /// 从单档 `.streamDeckProfile` 导入 profile（官方单档导入）。
+    fn import_profile(&mut self) {
+        let Some(device) = self.selected_device.clone() else {
+            self.error("先选中一个设备");
+            return;
+        };
+        let Some(path) = leandeck_core::ui_sink::ui().pick_file_filtered(
+            "导入 Profile",
+            "Stream Deck Profile (*.streamDeckProfile)\0*.streamDeckProfile\0所有文件 (*.*)\0*.*\0",
+        ) else {
+            return;
+        };
+        let imported = match leandeck_core::profile_archive::import_profile_archive(&path) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.error(format!("导入失败: {error}"));
+                return;
+            }
+        };
+        let rt = crate::rt().clone();
+        match rt.block_on(async {
+            leandeck_core::events::frontend::profiles::import_profile(device.clone(), imported).await
+        }) {
+            Ok(name) => {
+                self.reload_profiles();
+                self.switch_to_profile(device, name.clone());
+                self.note(format!("已导入 {name}"));
+            }
+            Err(error) => self.error(format!("导入失败: {}", error.description)),
+        }
+    }
+
+    /// 应用联动 profile（官方 Smart Profile）编辑窗口。
+    ///
+    /// 数据形状与官方 `applications.json` 一致：`{ 应用名: { 设备 id: profile 名 } }`。
+    /// 应用名来自 core 的 `applications` 事件，也允许手动输入（尚未切到前台的程序）。
+    fn smart_profiles_window(&mut self, ctx: &egui::Context) {
+        let devices = self.devices.clone();
+        let profiles = self.profiles.clone();
+        let mut open = self.smart_profiles_open;
+        let mut save = false;
+        let mut remove: Option<String> = None;
+        let mut new_app = String::new();
+
+        egui::Window::new("应用联动 Profile")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "应用切到前台时自动切换到指定页；留空表示不联动。软件需要先切到前台一次才会出现在下拉里。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+
+                let mut applications: Vec<String> = self
+                    .smart_profiles
+                    .keys()
+                    .cloned()
+                    .chain(self.observed_applications.iter().cloned())
+                    .collect();
+                applications.sort();
+                applications.dedup();
+
+                if applications.is_empty() {
+                    ui.label(egui::RichText::new("还没有观察到任何应用。先切到目标软件再回来。").weak());
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("smart_profiles_scroll")
+                    .max_height(360.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for app in &applications {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(app).strong());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if self.smart_profiles.contains_key(app)
+                                                && ui.small_button("移除").clicked()
+                                            {
+                                                remove = Some(app.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                                let mut mapping = self.smart_profiles.get(app).cloned().unwrap_or_default();
+                                let mut changed = false;
+                                for device in &devices {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&device.name).small());
+                                        let current = mapping.get(&device.id).cloned().unwrap_or_default();
+                                        let mut selected = current.clone();
+                                        egui::ComboBox::from_id_salt(("smart", app, &device.id))
+                                            .selected_text(if current.is_empty() {
+                                                "（不联动）".to_owned()
+                                            } else {
+                                                current.clone()
+                                            })
+                                            .width(220.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut selected, String::new(), "（不联动）");
+                                                for profile in &profiles {
+                                                    ui.selectable_value(
+                                                        &mut selected,
+                                                        profile.clone(),
+                                                        profile,
+                                                    );
+                                                }
+                                            });
+                                        if selected != current {
+                                            if selected.is_empty() {
+                                                mapping.remove(&device.id);
+                                            } else {
+                                                mapping.insert(device.id.clone(), selected);
+                                            }
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                                if changed {
+                                    if mapping.is_empty() {
+                                        self.smart_profiles.remove(app);
+                                    } else {
+                                        self.smart_profiles.insert(app.clone(), mapping);
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("添加应用");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut new_app)
+                            .desired_width(220.0)
+                            .hint_text("进程名，例如 Spotify.exe"),
+                    );
+                    if ui.button("添加").clicked() && !new_app.trim().is_empty() {
+                        self.smart_profiles
+                            .entry(new_app.trim().to_owned())
+                            .or_default();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        self.smart_profiles_open = false;
+                    }
+                    ui.label(
+                        egui::RichText::new("保存后立即生效。")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+
+        if let Some(app) = remove {
+            self.smart_profiles.remove(&app);
+        }
+        if save {
+            let rt = crate::rt().clone();
+            let value = self.smart_profiles.clone();
+            match rt.block_on(async {
+                leandeck_core::events::frontend::set_application_profiles(value).await
+            }) {
+                Ok(()) => self.note("应用联动已保存"),
+                Err(e) => self.error(format!("保存应用联动失败: {}", e.description)),
+            }
+        }
+        if !open {
+            self.smart_profiles_open = false;
+        }
+    }
+
+    /// 多动作面板里选中了子动作时删除所选；返回 true 表示这次 Delete 已被消费。
+    fn delete_selected_children(&mut self) -> bool {
+        let Some(editor) = self.editor.as_ref() else {
+            return false;
+        };
+        if !leandeck_core::multi_action::is_container(&editor.instance.action.uuid)
+            || self.multi_children_selected.is_empty()
+        {
+            return false;
+        }
+        let parent = editor.instance.context.clone();
+        if self.multi_children_parent.as_ref() != Some(&parent) {
+            return false;
+        }
+        let contexts: Vec<leandeck_core::shared::ActionContext> = editor
+            .instance
+            .children
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(index, _)| self.multi_children_selected.contains(index))
+            .map(|(_, child)| child.context.clone())
+            .collect();
+        if contexts.is_empty() {
+            return false;
+        }
+        self.apply_parent_edit(parent, ParentEditOp::RemoveMany(contexts));
+        true
+    }
+
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(editor) = self.editor.as_mut() else {
+        let Some(editor) = self.editor.as_ref() else {
             // 选中提示只在键格下方显示一次，右侧留白，和官方一致。
+            return;
+        };
+
+        // 编辑的是组合里的子动作（context.index != 0）：给一条回到父组合的入口。
+        let parent_context = parent_context_of(&editor.instance.context);
+        if let Some(parent_context) = parent_context {
+            let mut back = false;
+            ui.horizontal(|ui| {
+                back = ui
+                    .small_button("← 返回组合")
+                    .on_hover_text("回到包含这个子动作的多动作 / 切换动作面板")
+                    .clicked();
+            });
+            if back {
+                self.open_editor_context(&parent_context);
+            }
+        }
+
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
 
@@ -2511,6 +3002,42 @@ impl LeanDeckApp {
         let children = parent.children.clone().unwrap_or_default();
         let mut op: Option<ParentEditOp> = None;
 
+        // 换了一个父动作就丢掉多选状态（下标只对当前父动作有效）。
+        if self.multi_children_parent.as_ref() != Some(&parent_context) {
+            self.multi_children_parent = Some(parent_context.clone());
+            self.multi_children_selected.clear();
+            self.multi_children_anchor = None;
+        }
+        // 列表变短时丢掉越界下标（例如 core 侧已经删掉了子动作）。
+        let child_count = children.len();
+        self.multi_children_selected.retain(|index| *index < child_count);
+
+        let mut edit_child: Option<leandeck_core::shared::ActionContext> = None;
+        let mut delete_selected = false;
+        let mut clear_selection = false;
+
+        if self.multi_children_selected.is_empty() {
+            ui.label(
+                egui::RichText::new("拖动行可调整顺序；Ctrl+点击 多选子动作，Shift+点击 连选。")
+                    .small()
+                    .weak(),
+            );
+        } else {
+            let selected_count = self.multi_children_selected.len();
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(format!("删除所选 ({selected_count})"))
+                    .on_hover_text("删除所有选中的子动作（也可以按 Delete）")
+                    .clicked()
+                {
+                    delete_selected = true;
+                }
+                if ui.small_button("清除选择").clicked() {
+                    clear_selection = true;
+                }
+            });
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("multi_action_children")
             .auto_shrink([false, false])
@@ -2524,7 +3051,8 @@ impl LeanDeckApp {
                     );
                 }
                 for (index, child) in children.iter().enumerate() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let selected = self.multi_children_selected.contains(&index);
+                    let row_resp = child_row_scope(ui, index, selected, |ui| {
                         ui.horizontal(|ui| {
                             let prefix = if is_switch {
                                 if child.sequence == 0 { "主" } else { "副" }
@@ -2547,6 +3075,13 @@ impl LeanDeckApp {
                                 |ui| {
                                     if ui.small_button("删除").clicked() {
                                         op = Some(ParentEditOp::Remove(child.context.clone()));
+                                    }
+                                    if ui
+                                        .small_button("编辑")
+                                        .on_hover_text("打开这个子动作自己的设置")
+                                        .clicked()
+                                    {
+                                        edit_child = Some(child.context.clone());
                                     }
                                     if index + 1 < children.len()
                                         && ui.small_button("↓").on_hover_text("下移").clicked()
@@ -2653,6 +3188,23 @@ impl LeanDeckApp {
                             }
                         }
                     });
+
+                    // 整行：拖动源 + 放置目标（拖动重排 / 动作库动作落到这一行 = 追加）。
+                    if let Some(next) = child_row_dnd(ui, &row_resp, index) {
+                        op = Some(next);
+                    }
+
+                    // 点击选择：普通点击单选、Ctrl+点击切换、Shift+点击连选。
+                    if row_resp.clicked() {
+                        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                        update_child_selection(
+                            &mut self.multi_children_selected,
+                            &mut self.multi_children_anchor,
+                            index,
+                            ctrl,
+                            shift,
+                        );
+                    }
                 }
             });
 
@@ -2664,7 +3216,10 @@ impl LeanDeckApp {
             egui::vec2(ui.available_width(), 44.0),
             egui::Sense::CLICK | egui::Sense::DRAG,
         );
-        let hover = drop_resp.dnd_hover_payload::<DragPayload>().is_some();
+        let hover = matches!(
+            drop_resp.dnd_hover_payload::<DragPayload>().as_deref(),
+            Some(DragPayload::LibraryAction { .. })
+        );
         ui.painter().rect_filled(
             drop_rect,
             6.0,
@@ -2728,6 +3283,30 @@ impl LeanDeckApp {
                 }
             });
 
+        if clear_selection {
+            self.multi_children_selected.clear();
+            self.multi_children_anchor = None;
+        }
+
+        if let Some(context) = edit_child {
+            self.open_editor_context(&context);
+            return;
+        }
+
+        if delete_selected {
+            let contexts: Vec<leandeck_core::shared::ActionContext> = self
+                .multi_children_selected
+                .iter()
+                .filter_map(|index| children.get(*index))
+                .map(|child| child.context.clone())
+                .collect();
+            if contexts.is_empty() {
+                self.multi_children_selected.clear();
+            } else {
+                op = Some(ParentEditOp::RemoveMany(contexts));
+            }
+        }
+
         if let Some(op) = op {
             self.apply_parent_edit(parent_context, op);
         }
@@ -2790,6 +3369,33 @@ impl LeanDeckApp {
                         self.note("已删除子动作");
                     }
                     Err(e) => self.error(format!("删除失败: {}", e.description)),
+                }
+            }
+            ParentEditOp::RemoveMany(contexts) => {
+                if contexts.is_empty() {
+                    return;
+                }
+                let total = contexts.len();
+                // 每个 context 唯一，逐个删；core 每次删除都会重编号剩下的子动作，
+                // 所以这里必须按 context 删，不能按下标。
+                let mut failure = None;
+                for context in contexts {
+                    if let Err(e) = rt.block_on(async {
+                        leandeck_core::events::frontend::instances::remove_instance(context).await
+                    }) {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                match failure {
+                    Some(e) => self.error(format!("删除所选失败: {}", e.description)),
+                    None => {
+                        self.multi_children_selected.clear();
+                        self.multi_children_anchor = None;
+                        self.reload_profile();
+                        self.open_parent_editor(parent);
+                        self.note(format!("已删除 {total} 个子动作"));
+                    }
                 }
             }
             ParentEditOp::Move { from, to } => {
@@ -3488,6 +4094,29 @@ impl LeanDeckApp {
 
                 ui.add_space(8.0);
                 ui.separator();
+                ui.label(egui::RichText::new("应用联动 Profile（Smart Profile）").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "应用切到前台时自动打开指定页。软件需要先切到前台一次才会出现在列表里。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("编辑应用联动…").clicked() {
+                        let rt = crate::rt().clone();
+                        self.smart_profiles = rt.block_on(async {
+                            leandeck_core::events::frontend::get_application_profiles().await
+                        });
+                        self.smart_profiles_open = true;
+                    }
+                    if ui.small_button("打开配置文件").clicked() {
+                        let _ = open::that_detached(self.config.join("applications.json"));
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
                 ui.label(egui::RichText::new("目录").strong());
                 ui.horizontal_wrapped(|ui| {
                     ui.label("配置：");
@@ -3686,6 +4315,10 @@ impl eframe::App for LeanDeckApp {
         }
 
         // 拖放/点击到已有动作的键：确认后再替换，避免误删原动作。
+        if self.smart_profiles_open {
+            self.smart_profiles_window(ctx);
+        }
+
         if let Some(pending) = self.pending_replace.clone() {
             let mut do_replace = false;
             let mut cancel = false;
@@ -3972,5 +4605,147 @@ mod tests {
             Some((1, "com.elgato.streamdeck.system.openapp".to_owned())),
             "松手时应把动作 uuid 投递到鼠标所在的键位"
         );
+    }
+
+    #[test]
+    fn child_selection_click_ctrl_and_shift() {
+        use std::collections::BTreeSet;
+        let mut selected = BTreeSet::new();
+        let mut anchor = None;
+
+        // 普通点击：只选这一行。
+        update_child_selection(&mut selected, &mut anchor, 2, false, false);
+        assert_eq!(selected, BTreeSet::from([2]));
+        assert_eq!(anchor, Some(2));
+
+        // Ctrl+点击：切换。
+        update_child_selection(&mut selected, &mut anchor, 0, true, false);
+        assert_eq!(selected, BTreeSet::from([0, 2]));
+        update_child_selection(&mut selected, &mut anchor, 2, true, false);
+        assert_eq!(selected, BTreeSet::from([0]));
+        // Ctrl 点击也会移动锚点，Shift 从最近一次点击处连选。
+        assert_eq!(anchor, Some(2));
+
+        // Shift+点击：从锚点连选（含两端）。
+        update_child_selection(&mut selected, &mut anchor, 3, false, true);
+        assert_eq!(selected, BTreeSet::from([2, 3]));
+
+        // 反向连选也成立（锚点不随 Shift 点击移动）。
+        update_child_selection(&mut selected, &mut anchor, 0, false, true);
+        assert_eq!(selected, BTreeSet::from([0, 1, 2]));
+        assert_eq!(anchor, Some(2));
+
+        // 没有锚点时 Shift 只选当前行。
+        let mut selected = BTreeSet::new();
+        let mut anchor = None;
+        update_child_selection(&mut selected, &mut anchor, 1, false, true);
+        assert_eq!(selected, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn child_drop_reorder_ignores_same_row() {
+        assert_eq!(child_drop_reorder(0, 1), Some((0, 1)));
+        assert_eq!(child_drop_reorder(3, 1), Some((3, 1)));
+        assert_eq!(child_drop_reorder(2, 2), None);
+    }
+
+    #[test]
+    fn parent_context_is_only_defined_for_children() {
+        let mut context = leandeck_core::shared::ActionContext {
+            device: "D".to_owned(),
+            profile: "P".to_owned(),
+            controller: "Keypad".to_owned(),
+            position: 3,
+            index: 0,
+        };
+        assert!(parent_context_of(&context).is_none(), "顶层动作没有父组合");
+
+        context.index = 2;
+        let parent = parent_context_of(&context).expect("子动作应能定位到父组合");
+        assert_eq!(parent.index, 0);
+        assert_eq!(parent.position, 3);
+        assert_eq!(parent.controller, "Keypad");
+        assert_eq!(parent.profile, "P");
+    }
+
+    /// 拖子动作行到另一行上：应产生 Move { from, to }，而不是删除或添加。
+    #[test]
+    fn dragging_child_row_onto_another_row_reorders() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut row_rects = [Rect::NOTHING; 2];
+        let mut ops: Vec<ParentEditOp> = Vec::new();
+
+        fn run_frame(
+            ctx: &egui::Context,
+            screen: Rect,
+            events: Vec<EguiEvent>,
+            row_rects: &mut [Rect; 2],
+            ops: &mut Vec<ParentEditOp>,
+        ) {
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::Area::new(egui::Id::new("test_children"))
+                    .fixed_pos(Pos2::new(20.0, 20.0))
+                    .show(ctx, |ui| {
+                        ui.set_width(220.0);
+                        for index in 0..2 {
+                            let resp = child_row_scope(ui, index, false, |ui| {
+                                ui.label(format!("子动作 {}", index + 1));
+                            });
+                            row_rects[index] = resp.rect;
+                            if let Some(op) = child_row_dnd(ui, &resp, index) {
+                                ops.push(op);
+                            }
+                        }
+                    });
+            });
+        }
+
+        run_frame(&ctx, screen, vec![], &mut row_rects, &mut ops);
+        run_frame(&ctx, screen, vec![], &mut row_rects, &mut ops);
+        assert!(
+            row_rects.iter().all(|r| r.is_positive()),
+            "应记录子动作行区域"
+        );
+
+        let start = row_rects[0].center();
+        let end = row_rects[1].center();
+        run_frame(
+            &ctx,
+            screen,
+            vec![EguiEvent::PointerMoved(start), press(start, true)],
+            &mut row_rects,
+            &mut ops,
+        );
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            run_frame(
+                &ctx,
+                screen,
+                vec![EguiEvent::PointerMoved(start + (end - start) * t)],
+                &mut row_rects,
+                &mut ops,
+            );
+        }
+        run_frame(
+            &ctx,
+            screen,
+            vec![press(end, false)],
+            &mut row_rects,
+            &mut ops,
+        );
+
+        assert_eq!(ops.len(), 1, "松手时应只产生一次重排操作");
+        match &ops[0] {
+            ParentEditOp::Move { from, to } => {
+                assert_eq!((*from, *to), (0, 1), "第 1 行拖到第 2 行上");
+            }
+            _ => panic!("拖到别的行上应产生 Move"),
+        }
     }
 }

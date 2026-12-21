@@ -233,6 +233,44 @@ pub async fn create_profile(device: String, id: String, template: Option<String>
 	crate::ui().emit("profiles", serde_json::Value::Null);
 	Ok(())
 }
+
+/// 导入一个已解析的 profile（单档导入）。
+///
+/// `imported` 里的图片路径已经由 `profile_archive::import_profile_archive`
+/// 落到本机配置目录，这里只负责选一个不冲突的名字并写盘。
+pub async fn import_profile(device: String, mut imported: crate::shared::Profile) -> Result<String, Error> {
+	if !DEVICES.contains_key(&device) {
+		return Err(Error::new(format!("device {device} not found")));
+	}
+	let existing: std::collections::HashSet<String> =
+		get_device_profiles(&device).unwrap_or_default().into_iter().collect();
+
+	// 官方导入时允许重命名；这里自动加序号，绝不覆盖已有 profile。
+	let base = if imported.id.trim().is_empty() {
+		"Imported Profile".to_owned()
+	} else {
+		imported.id.trim().to_owned()
+	};
+	let mut name = base.clone();
+	let mut counter = 2usize;
+	while existing.contains(&name) {
+		name = format!("{base} {counter}");
+		counter += 1;
+	}
+
+	imported.id = name.clone();
+	imported.stale = true;
+
+	let mut locks = acquire_locks_mut().await;
+	let info = DEVICES.get(&device).map(|d| d.clone()).ok_or_else(|| Error::new(format!("device {device} not found")))?;
+	let store = locks.profile_stores.get_profile_store_mut(&info, &name).await?;
+	store.value = imported;
+	store.save()?;
+	drop(locks);
+
+	crate::ui().emit("profiles", serde_json::Value::Null);
+	Ok(name)
+}
 /// profile 导航栈：记录从哪个 profile 进来的，供「返回上级」使用。
 ///
 /// Elgato 的 profile 是树形结构（子 profile 有 parent），LeanDeck 存的是
@@ -255,11 +293,35 @@ pub async fn navigate_to_profile(device: String, target: String) -> Result<(), E
 		}
 	}
 
-	set_selected_profile(device, target).await
+	set_selected_profile(device.clone(), target.clone()).await?;
+
+	// 进入文件夹后读取该页 Exit 动作上的 AutoExit（官方 6.5+）。
+	// 没有设置就取消计时，避免从带自动退出的文件夹切到普通页后误退。
+	let delay = exit_auto_exit_seconds(&device, &target).await;
+	crate::folder_nav::arm(&device, &target, delay);
+	crate::folder_nav::ensure_ticker();
+	Ok(())
+}
+
+/// 读取某个 profile 里 Exit 动作的 AutoExit 设置（秒）。
+async fn exit_auto_exit_seconds(device: &str, profile_id: &str) -> Option<u64> {
+	let profile = get_selected_profile(device.to_owned()).await.ok()?;
+	if profile.id != profile_id {
+		return None;
+	}
+	profile
+		.keys
+		.iter()
+		.chain(profile.sliders.iter())
+		.chain(profile.infobars.iter())
+		.flatten()
+		.find(|instance| instance.action.uuid == "com.elgato.streamdeck.profile.backtoparent")
+		.and_then(|instance| crate::folder_nav::parse_auto_exit(&instance.settings))
 }
 
 /// 返回上一个 profile（Elgato 的「返回上级」）。
 pub async fn back_to_parent_profile(device: String) -> Result<(), Error> {
+	crate::folder_nav::disarm(&device);
 	let previous = PROFILE_STACK
 		.lock()
 		.ok()
@@ -272,6 +334,80 @@ pub async fn back_to_parent_profile(device: String) -> Result<(), Error> {
 			Ok(())
 		}
 	}
+}
+
+/// 长按 Exit：一次回到最外层（根页），并清空导航栈。
+pub async fn back_to_root_profile(device: String) -> Result<(), Error> {
+	crate::folder_nav::disarm(&device);
+	let root = PROFILE_STACK.lock().ok().and_then(|mut stack| {
+		let stack = stack.get_mut(&device)?;
+		let root = stack.first().cloned();
+		stack.clear();
+		root
+	});
+	match root {
+		Some(root) => set_selected_profile(device, root).await,
+		None => Ok(()),
+	}
+}
+
+/// 取某个 profile 在页组里的位置（0 基页码 + 总页数）。
+///
+/// 不在任何页组里（文件夹子页、单独的 profile）时返回 `None`。
+pub async fn page_position(device: &str, profile: &str) -> Option<crate::page_nav::PagePosition> {
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	let pages = stores.page_group(device, profile).ok()?;
+	if pages.is_empty() {
+		return None;
+	}
+	let index = pages.iter().position(|page| page == profile)?;
+	crate::page_nav::PagePosition::from_index(index, pages.len())
+}
+
+/// 当前页的 1 基页码（`Page Indicator` 用，键面渲染每帧会调）。
+///
+/// 先读无锁镜像，避免渲染路径去抢 profile 存储的写锁。
+pub fn remembered_page_number(device: &str) -> Option<(usize, usize)> {
+	let current = crate::store::profiles::remembered_selected_page(device)?;
+	let stores = crate::store::profiles::DEVICE_STORES.try_read().ok()?;
+	let pages = stores.page_group_read(device, &current)?;
+	let index = pages.iter().position(|page| page == &current)?;
+	Some((index + 1, pages.len()))
+}
+
+/// 跳到页组里的指定页（官方 `page.goto`，0 基 `PageIndex`）。
+///
+/// 越界时返回错误，GUI/动作会给出「目标页不存在」的提示，而不是静默跳到
+/// 别的页——官方帮助中心明确要求无效目标要提示。
+pub async fn goto_page(device: String, index: usize) -> Result<(), Error> {
+	let current = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		stores.get_selected_profile(&device)?
+	};
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	let pages = stores.page_group(&device, &current).unwrap_or_default();
+	drop(stores);
+	if pages.is_empty() {
+		return Err(Error::new(format!("{current} 不在任何页组里，无法跳页")));
+	}
+	let Some(target) = pages.get(index) else {
+		return Err(Error::new(format!(
+			"目标页不存在：PageIndex {index}，当前页组只有 {} 页",
+			pages.len()
+		)));
+	};
+	set_selected_profile(device, target.clone()).await
+}
+
+/// 当前页的 1 基页码（`Page Indicator` 用）。
+pub async fn current_page_number(device: &str) -> Option<(usize, usize)> {
+	let current = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		stores.get_selected_profile(device).ok()?
+	};
+	page_position(device, &current)
+		.await
+		.map(|position| (position.display(), position.total))
 }
 
 /// 翻页。
@@ -290,12 +426,17 @@ pub async fn switch_page(device: String, direction: i32) -> Result<(), Error> {
 		return Ok(());
 	}
 
-	let idx = profiles.iter().position(|p| *p == current).unwrap_or(0);
-	let next = if direction >= 0 {
-		(idx + 1) % profiles.len()
-	} else {
-		(idx + profiles.len() - 1) % profiles.len()
+	let index = profiles.iter().position(|page| *page == current).unwrap_or(0);
+	let Some(position) = crate::page_nav::PagePosition::from_index(index, profiles.len()) else {
+		return Ok(());
 	};
-
-	set_selected_profile(device, profiles[next].clone()).await
+	let next = if direction >= 0 {
+		position.next()
+	} else {
+		position.previous()
+	};
+	match next.and_then(|next| profiles.get(next).cloned()) {
+		Some(target) => set_selected_profile(device, target).await,
+		None => Ok(()),
+	}
 }

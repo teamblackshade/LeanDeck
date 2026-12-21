@@ -33,6 +33,8 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 	};
 
 	let _ = key_moved(crate::ui(), context.clone(), true).await;
+	// 文件夹里的任何按键活动都会推迟 Auto Exit 倒计时。
+	crate::folder_nav::note_activity(device);
 	KEY_DOWN_TARGETS.insert((device.to_owned(), key), (context.clone(), std::time::Instant::now()));
 
 	let Some(instance) = get_slot_mut(&context, &mut locks).await? else { return Ok(()) };
@@ -71,9 +73,12 @@ pub async fn key_down(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		// 内置动作（Elgato 编译进 exe 的那些）由 core 直接执行，
 		// 不经过 WebSocket。这样迁移过来的 profile 立刻可用。
 		if crate::builtin_actions::handles(&instance.action.uuid) {
-			// 「打开应用」要区分短按/长按：短按启动或切前台，长按退出。
+			// 「打开应用」要区分短按/长按：短按启动，长按退出。
+			// 「返回上级」也要区分：短按回上级，长按直接回根页。
 			// 所以按下时不做事，等 `key_up` 拿到按住时长再决定。
-			if crate::builtin_actions::is_open_app(&instance.action.uuid) {
+			if crate::builtin_actions::is_open_app(&instance.action.uuid)
+				|| instance.action.uuid == "com.elgato.streamdeck.profile.backtoparent"
+			{
 				drop(locks);
 				return Ok(());
 			}
@@ -133,7 +138,21 @@ pub async fn key_up(device: &str, key: u8) -> Result<(), anyhow::Error> {
 	let slot = get_slot_mut(&context, &mut locks).await?;
 	let Some(instance) = slot else { return Ok(()) };
 
-	// 「打开应用」：短按启动或切前台，长按退出。
+	// 官方 Exit：短按回上级，长按直接回最外层根页。
+	if instance.action.uuid == "com.elgato.streamdeck.profile.backtoparent" {
+		drop(locks);
+		let result = if held >= crate::app_window::LONG_PRESS {
+			crate::events::frontend::profiles::back_to_root_profile(device.to_owned()).await
+		} else {
+			crate::events::frontend::profiles::back_to_parent_profile(device.to_owned()).await
+		};
+		if let Err(error) = result {
+			log::warn!("返回上级失败: {error}");
+		}
+		return Ok(());
+	}
+
+	// 「打开应用」：短按启动（已运行则不抢前台），长按退出。
 	if crate::builtin_actions::is_open_app(&instance.action.uuid) {
 		let clone = instance.clone();
 		drop(locks);
