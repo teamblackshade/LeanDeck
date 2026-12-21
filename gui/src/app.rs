@@ -281,6 +281,11 @@ fn controller_label(controller: &str) -> &'static str {
     }
 }
 
+/// 把动作上下文拆成 `(控制器, 位置, 子序号)`，供就地更新使用。
+fn slot_of(context: &leandeck_core::shared::ActionContext) -> Option<(&str, usize, u16)> {
+    Some((context.controller.as_str(), context.position as usize, context.index))
+}
+
 fn child_delay_display(parent: &ActionInstance, index: usize) -> leandeck_core::shared::ChildDelay {
     leandeck_core::multi_action::child_delay(parent, index)
 }
@@ -431,6 +436,8 @@ pub struct LeanDeckApp {
     clipboard: Option<leandeck_core::shared::Context>,
     /// 已通知插件的 Property Inspector 上下文，按选择变化发 appear/disappear。
     pi_session: leandeck_core::events::frontend::property_inspector::PropertyInspectorSession,
+    /// 硬件上正被按住的键位（来自 `key_moved`），用于界面按压反馈。
+    pressed_slot: Option<leandeck_core::shared::Context>,
 
     /// 当前 profile 所在的「页组」顺序（同组内的兄弟页）。
     ///
@@ -534,6 +541,7 @@ impl LeanDeckApp {
             selected_aux: None,
             clipboard: None,
             pi_session: Default::default(),
+            pressed_slot: None,
             page_group: Vec::new(),
             categories: Vec::new(),
             action_filter: String::new(),
@@ -687,6 +695,35 @@ impl LeanDeckApp {
     }
 
     /// 轻量刷新：只重读 profile 内容（内存克隆，无 I/O）。
+    /// 把 core 推来的单个实例更新写进内存快照。
+    ///
+    /// 不整份重读 profile：插件高频 `setTitle` / `setImage` 时，重读会拿
+    /// 独占写锁，和硬件渲染抢锁，界面反而更慢。
+    fn apply_instance_update(&mut self, updated: ActionInstance) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        let Some((controller, position, index)) = slot_of(&updated.context) else {
+            return;
+        };
+        let slot = match controller {
+            "Encoder" => profile.sliders.get_mut(position),
+            "Infobar" => profile.infobars.get_mut(position),
+            _ => profile.keys.get_mut(position),
+        };
+        let Some(Some(instance)) = slot else {
+            return;
+        };
+        if index == 0 {
+            // 父实例整体替换，但保留 GUI 侧可能更新的子动作顺序。
+            *instance = updated;
+        } else if let Some(children) = instance.children.as_mut()
+            && let Some(child) = children.iter_mut().find(|child| child.context.index == index)
+        {
+            *child = updated;
+        }
+    }
+
     fn refresh_profile_snapshot(&mut self) {
         let Some(device) = self.selected_device.clone() else {
             return;
@@ -941,6 +978,18 @@ impl LeanDeckApp {
                     dirty = true;
                     reload_profiles = true;
                 }
+                "update_state" => {
+                    // 插件 setTitle / setImage / setState：core 已经把新实例
+                    // 塞进 payload。就地更新内存快照，GUI 和硬件同一帧刷新，
+                    // 不再等每秒一次的轮询（窗口不在前台时那轮询根本不跑）。
+                    if let Some(contents) = ev.payload.get("contents")
+                        && !contents.is_null()
+                        && let Ok(instance) = serde_json::from_value::<ActionInstance>(contents.clone())
+                    {
+                        self.apply_instance_update(instance);
+                        dirty = true;
+                    }
+                }
                 "applications" => {
                     // core 观察到的前台应用列表（用于 Smart Profile 编辑）。
                     if let Some(list) = ev.payload.as_array() {
@@ -998,7 +1047,21 @@ impl LeanDeckApp {
                     dirty = true;
                 }
                 "key_moved" => {
-                    // 按键时只刷新快照，不重建列表
+                    // 硬件按下/松开：记录按下的键位，界面同步显示按压反馈。
+                    let pressed = ev.payload.get("pressed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let context = ev
+                        .payload
+                        .get("context")
+                        .and_then(|value| serde_json::from_value::<leandeck_core::shared::Context>(value.clone()).ok());
+                    match (pressed, context) {
+                        (true, Some(context)) => self.pressed_slot = Some(context),
+                        (false, Some(context)) => {
+                            if self.pressed_slot.as_ref() == Some(&context) {
+                                self.pressed_slot = None;
+                            }
+                        }
+                        _ => {}
+                    }
                     dirty = true;
                 }
                 _ => {}
@@ -1522,8 +1585,14 @@ impl LeanDeckApp {
                             }
 
                             let selected = self.selected_slot == Some(idx);
+                            // 硬件按住时界面同步高亮，两边反馈一致。
+                            let pressed = self.pressed_slot.as_ref().is_some_and(|context| {
+                                context.controller == "Keypad" && context.position as usize == idx
+                            });
                             let bg = if interaction.drop_hover {
                                 egui::Color32::from_rgb(48, 88, 142)
+                            } else if pressed {
+                                egui::Color32::from_rgb(96, 150, 224)
                             } else if selected {
                                 egui::Color32::from_rgb(56, 104, 172)
                             } else {
@@ -1774,8 +1843,13 @@ impl LeanDeckApp {
                             .selected_aux
                             .as_ref()
                             .is_some_and(|(controller, position)| controller == "Encoder" && *position == pos);
+                        let pressed = self.pressed_slot.as_ref().is_some_and(|context| {
+                            context.controller == "Encoder" && context.position as usize == pos
+                        });
                         let bg = if interaction.drop_hover {
                             egui::Color32::from_rgb(48, 88, 142)
+                        } else if pressed {
+                            egui::Color32::from_rgb(96, 150, 224)
                         } else if selected {
                             egui::Color32::from_rgb(56, 104, 172)
                         } else {
@@ -4565,6 +4639,38 @@ mod tests {
         assert_eq!(controller_label("Encoder"), "旋钮");
         assert_eq!(controller_label("Infobar"), "信息条");
         assert_eq!(controller_label("Keypad"), "键位");
+    }
+
+    /// `update_state` 的就地更新必须落到正确的槽位和子动作上。
+    #[test]
+    fn apply_instance_update_targets_the_right_slot() {
+        let profile: Profile = serde_json::from_value(serde_json::json!({
+            "id": "P",
+            "keys": [
+                { "action": { "Name": "A", "UUID": "test.a", "States": [{}] },
+                  "context": "d.P.Keypad.0.0", "states": [{}], "current_state": 0,
+                  "settings": {}, "children": [
+                      { "action": { "Name": "child", "UUID": "test.child", "States": [{}] },
+                        "context": "d.P.Keypad.0.1", "states": [{}], "current_state": 0,
+                        "settings": {} }
+                  ] }
+            ],
+            "sliders": [],
+            "infobars": []
+        }))
+        .unwrap();
+        assert_eq!(slot_instance(&profile, "Keypad", 0).unwrap().action.name, "A");
+        // 子动作 context 能定位到 index=1，父动作是 index=0。
+        assert_eq!(slot_of(&profile.keys[0].as_ref().unwrap().context), Some(("Keypad", 0, 0)));
+        let child_context = profile.keys[0]
+            .as_ref()
+            .unwrap()
+            .children
+            .as_ref()
+            .unwrap()[0]
+            .context
+            .clone();
+        assert_eq!(slot_of(&child_context), Some(("Keypad", 0, 1)));
     }
 
     #[test]

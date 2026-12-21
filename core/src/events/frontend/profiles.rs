@@ -14,11 +14,23 @@ pub async fn get_page_group(device: &str, profile: &str) -> Vec<String> {
 	stores.page_group(device, profile).unwrap_or_default()
 }
 pub async fn get_selected_profile(device: String) -> Result<crate::shared::Profile, Error> {
-	let mut locks = acquire_locks_mut().await;
 	if !DEVICES.contains_key(&device) {
 		return Err(Error::new(format!("device {device} not found")));
 	}
 
+	// 只读路径优先：GUI 每秒取一次快照，如果这里拿写锁，就会和硬件渲染、
+	// 切页逐格清屏抢同一把独占锁——表现就是「界面总比设备慢半拍」。
+	{
+		let locks = crate::store::profiles::acquire_locks().await;
+		if let Some(selected) = locks.device_stores.selected_profile_of(&device) {
+			let info = DEVICES.get(&device).map(|d| d.clone()).ok_or_else(|| Error::new("device not found".to_owned()))?;
+			let profile = locks.profile_stores.get_profile_store(&info, &selected)?;
+			return Ok(profile.value.clone());
+		}
+	}
+
+	// store 还没建（设备刚连上）：退回写锁初始化。
+	let mut locks = acquire_locks_mut().await;
 	let selected_profile = locks.device_stores.get_selected_profile(&device)?;
 	let profile = locks.profile_stores.get_profile_store(&DEVICES.get(&device).unwrap(), &selected_profile)?;
 
