@@ -2,8 +2,9 @@
 //!
 //! 官方 6.5 起，每个文件夹可以设置 0–60 秒自动退出；单个动作可以覆盖。
 //! LeanDeck 的文件夹是「父 profile + 子 profile」，`Exit` 动作就是
-//! `com.elgato.streamdeck.profile.backtoparent`，Auto Exit 存在它的
-//! `settings.AutoExit = { Delay, Enabled }` 里（官方落盘形状）。
+//! `com.elgato.streamdeck.profile.backtoparent`。官方落盘形状是 Exit 动作
+//! 对象上与 `Settings` 平级的 `AutoExit = { Delay, Enabled }`；
+//! GUI 表单也会把它写进 `settings.AutoExit`，读取时两者都兼容。
 //!
 //! 这里只放纯函数与计时状态，真正的切 profile 由调用方完成。
 
@@ -127,10 +128,12 @@ pub fn expired(now: Instant) -> Vec<(String, String)> {
 pub fn ensure_ticker() {
 	use std::sync::Once;
 	static START: Once = Once::new();
+	// 运行时的判断必须在 `call_once` 外面：如果第一次调用来自非 runtime
+	// 线程，`Once` 会被白白消耗掉，Auto Exit 之后永远起不来。
+	if tokio::runtime::Handle::try_current().is_err() {
+		return;
+	}
 	START.call_once(|| {
-		if tokio::runtime::Handle::try_current().is_err() {
-			return;
-		}
 		tokio::spawn(async {
 			let mut tick = tokio::time::interval(Duration::from_millis(500));
 			tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

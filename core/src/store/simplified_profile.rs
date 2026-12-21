@@ -74,6 +74,8 @@ pub struct DiskActionInstance {
 	pub multi_action_delays: Option<Vec<crate::shared::ChildDelay>>,
 	#[serde(default)]
 	pub sequence: u8,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub auto_exit: Option<serde_json::Value>,
 }
 
 impl From<ActionInstance> for DiskActionInstance {
@@ -153,6 +155,7 @@ impl From<ActionInstance> for DiskActionInstance {
 			override_state: value.override_state,
 			multi_action_delays: value.multi_action_delays,
 			sequence: value.sequence,
+			auto_exit: value.auto_exit,
 		}
 	}
 }
@@ -212,6 +215,7 @@ impl DiskActionInstance {
 			override_state: self.override_state,
 			multi_action_delays: self.multi_action_delays,
 			sequence: self.sequence,
+			auto_exit: self.auto_exit,
 		}
 	}
 }

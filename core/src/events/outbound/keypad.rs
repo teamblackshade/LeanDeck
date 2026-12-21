@@ -210,6 +210,14 @@ pub async fn key_up(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		}
 	}
 
+	// 内置动作没有插件进程：key_down 已经执行完，这里不能再往插件队列里
+	// 排一条永远发不出去的 keyUp（每按一次就积压一条消息）。
+	if crate::builtin_actions::handles(&instance.action.uuid) {
+		let _ = update_state(crate::ui(), instance.context.clone(), &mut locks).await;
+		mark_profile_stale(device, &mut locks).await?;
+		return Ok(());
+	}
+
 	if instance.states.len() == 2 && !instance.action.disable_automatic_states {
 		instance.current_state = (instance.current_state + 1) % (instance.states.len() as u16);
 	}
@@ -346,6 +354,7 @@ mod tests {
 			override_state,
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 		}
 	}
 

@@ -47,10 +47,13 @@ impl PagePosition {
 
 /// 把 `PageIndex` 设置值（可能是数字、字符串或浮点）解析成 0 基下标。
 ///
-/// 官方保存为整数；迁移数据里偶尔是字符串，这里一起兼容。
+/// 官方保存为整数；迁移数据里偶尔是字符串或浮点，这里一起兼容。
 pub fn parse_page_index(value: &serde_json::Value) -> Option<usize> {
 	match value {
-		serde_json::Value::Number(number) => number.as_u64().map(|n| n as usize),
+		serde_json::Value::Number(number) => number
+			.as_u64()
+			.map(|n| n as usize)
+			.or_else(|| number.as_f64().filter(|n| *n >= 0.0).map(|n| n as usize)),
 		serde_json::Value::String(text) => text.trim().parse().ok(),
 		_ => None,
 	}
@@ -94,7 +97,9 @@ mod tests {
 	fn parses_numeric_and_string_indexes() {
 		assert_eq!(parse_page_index(&serde_json::json!(2)), Some(2));
 		assert_eq!(parse_page_index(&serde_json::json!("1")), Some(1));
+		assert_eq!(parse_page_index(&serde_json::json!(1.0)), Some(1), "浮点也能读");
 		assert_eq!(parse_page_index(&serde_json::json!(-1)), None);
+		assert_eq!(parse_page_index(&serde_json::json!(-1.5)), None);
 		assert_eq!(parse_page_index(&serde_json::json!(null)), None);
 	}
 

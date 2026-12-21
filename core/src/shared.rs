@@ -485,6 +485,10 @@ pub struct ActionInstance {
 	/// Multi Action Switch 的槽位：0 = primary，1 = secondary。
 	#[serde(default, skip_serializing_if = "is_zero_u8")]
 	pub sequence: u8,
+	/// 官方 `AutoExit`：Exit 动作上的文件夹自动退出设置
+	/// （`{ "Delay": 10, "Enabled": true }`），与 `Settings` 平级。
+	#[serde(default, skip_serializing_if = "Option::is_none", alias = "AutoExit")]
+	pub auto_exit: Option<serde_json::Value>,
 }
 
 fn is_zero_u8(value: &u8) -> bool {
@@ -610,6 +614,17 @@ pub static CATEGORIES: LazyLock<RwLock<HashMap<String, Category>>> = LazyLock::n
 
 /// 构造一个内置动作的清单项。
 fn builtin_action(name: &str, uuid: &str, tooltip: &str) -> Action {
+	// 导航类动作在官方清单里是 `SupportedInMultiActions: false`：
+	// 放进 Multi Action 会在序列中途切页/退出，语义不成立。
+	let supported_in_multi_actions = !matches!(
+		uuid,
+		"com.elgato.streamdeck.page.next"
+			| "com.elgato.streamdeck.page.previous"
+			| "com.elgato.streamdeck.page.goto"
+			| "com.elgato.streamdeck.page.indicator"
+			| "com.elgato.streamdeck.profile.backtoparent"
+			| "com.elgato.streamdeck.profile.openchild"
+	);
 	serde_json::from_value(serde_json::json!({
 		"name": name,
 		"uuid": uuid,
@@ -617,7 +632,7 @@ fn builtin_action(name: &str, uuid: &str, tooltip: &str) -> Action {
 		"tooltip": tooltip,
 		"controllers": ["Keypad"],
 		"states": [{ "image": "", "text": name, "show": true }],
-		"supported_in_multi_actions": true
+		"supported_in_multi_actions": supported_in_multi_actions
 	}))
 	.expect("内置动作清单项格式固定，不会失败")
 }
@@ -656,6 +671,16 @@ mod tests {
 		// 其他内置动作仍然用清单默认值，不受影响。
 		let hotkey = builtin_action("Hotkey", "com.elgato.streamdeck.system.hotkey", "发送键盘组合键");
 		assert_eq!(hotkey.states[0].alignment, ActionState::default().alignment);
+	}
+
+	#[test]
+	fn navigation_actions_are_not_offered_inside_multi_actions() {
+		let next = builtin_action("Next Page", "com.elgato.streamdeck.page.next", "");
+		let back = builtin_action("Back", "com.elgato.streamdeck.profile.backtoparent", "");
+		let hotkey = builtin_action("Hotkey", "com.elgato.streamdeck.system.hotkey", "");
+		assert!(!next.supported_in_multi_actions);
+		assert!(!back.supported_in_multi_actions);
+		assert!(hotkey.supported_in_multi_actions);
 	}
 
 	#[test]

@@ -116,7 +116,32 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	// 兜底再同步一次：上面的提前更新可能因为 id 与 selected 相同而没走到，
 	// 这里保证镜像与存储最终一致。
 	crate::store::profiles::remember_selected_page(&device, &id);
+	// 页码镜像也在锁内算好：渲染路径不能再去抢这把写锁，否则切页瞬间
+	// Page Indicator 会闪一下 1/1。
+	let page_mirror = locks
+		.device_stores
+		.page_group_read(&device, &id)
+		.and_then(|pages| {
+			let index = pages.iter().position(|page| page == &id)?;
+			Some((index + 1, pages.len()))
+		})
+		.or(Some((1, 1)));
 	drop(locks);
+	if let Some((current, total)) = page_mirror {
+		crate::store::profiles::remember_page_number(&device, current, total);
+	}
+
+	// 硬件翻页 / Go to Page 后 GUI 也要换页，否则界面停在旧页快照。
+	crate::ui().emit(
+		"selected_profile",
+		serde_json::json!({ "device": device, "profile": id }),
+	);
+
+	// Auto Exit：每次落到新 profile 都重新判定。新页里有 Exit 且开了 AutoExit
+	// 就（重新）开始计时；没有就取消，避免离开文件夹后还残留计时器。
+	let delay = exit_auto_exit_seconds(&device, &id).await;
+	crate::folder_nav::arm(&device, &id, delay);
+	crate::folder_nav::ensure_ticker();
 
 	// 切换 profile 后必须重新渲染，否则设备会停在上一个 profile 的画面上。
 	//
@@ -181,8 +206,77 @@ pub async fn rename_profile(device: String, old_id: String, new_id: String, reta
 	}
 
 	locks.profile_stores.rename_profile(&DEVICES.get(&device).unwrap(), &old_id, &new_id, retain).await?;
+	drop(locks);
+
+	// 页组里存的是 profile 名。改名后不改写页组，页切换器会指向已不存在的
+	// 名字，`switch_page` 退化成「全部 profile」，Page Indicator 掉成 1/1。
+	if !retain && old_id != new_id {
+		remap_page_groups(&device, &old_id, &new_id).await;
+	}
 
 	Ok(())
+}
+
+/// 把新页插到 `anchor` 后面，并把整组重新登记。
+///
+/// 「复制当前页」用它：副本要出现在同一个页组里、紧跟原页，
+/// 否则页切换器和翻页键都找不到它。
+pub async fn insert_page_after(device: &str, anchor: &str, new_page: &str) {
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	let Ok(mut group) = stores.page_group(device, anchor) else {
+		return;
+	};
+	if group.is_empty() {
+		group = vec![anchor.to_owned()];
+	}
+	if group.iter().any(|page| page == new_page) {
+		return;
+	}
+	let position = group
+		.iter()
+		.position(|page| page == anchor)
+		.map(|index| index + 1)
+		.unwrap_or(group.len());
+	group.insert(position, new_page.to_owned());
+	let groups: std::collections::HashMap<String, Vec<String>> =
+		group.iter().map(|page| (page.clone(), group.clone())).collect();
+	let _ = stores.set_page_groups(device, groups);
+}
+
+/// 把页组里的 `old` 全部替换成 `new`（改名 / 复制后保持页组完整）。
+pub async fn remap_page_groups(device: &str, old: &str, new: &str) {
+	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+	let Ok(groups) = stores.all_page_groups(device) else {
+		return;
+	};
+	if groups.is_empty() {
+		return;
+	}
+	let mut changed = false;
+	let mut next: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+	for (key, members) in groups {
+		let remapped: Vec<String> = members
+			.iter()
+			.map(|member| {
+				if member == old {
+					changed = true;
+					new.to_owned()
+				} else {
+					member.clone()
+				}
+			})
+			.collect();
+		let key = if key == old {
+			changed = true;
+			new.to_owned()
+		} else {
+			key
+		};
+		next.insert(key, remapped);
+	}
+	if changed {
+		let _ = stores.set_page_groups(device, next);
+	}
 }
 
 pub async fn rerender_images(_app: &dyn crate::UiSink) -> Result<(), anyhow::Error> {
@@ -295,15 +389,16 @@ pub async fn navigate_to_profile(device: String, target: String) -> Result<(), E
 
 	set_selected_profile(device.clone(), target.clone()).await?;
 
-	// 进入文件夹后读取该页 Exit 动作上的 AutoExit（官方 6.5+）。
-	// 没有设置就取消计时，避免从带自动退出的文件夹切到普通页后误退。
-	let delay = exit_auto_exit_seconds(&device, &target).await;
-	crate::folder_nav::arm(&device, &target, delay);
-	crate::folder_nav::ensure_ticker();
+	// Auto Exit 的计时由 `set_selected_profile` 统一处理（它能看到新页里的
+	// Exit 动作），这里不再重复 arm，避免两处逻辑漂移。
 	Ok(())
 }
 
 /// 读取某个 profile 里 Exit 动作的 AutoExit 设置（秒）。
+///
+/// 官方落盘形状是 Exit 动作对象上与 `Settings` 平级的 `AutoExit`
+/// （`{ "Delay": 10, "Enabled": true }`），所以先读动作字段，再兼容
+/// GUI 表单写进 `settings.AutoExit` 的形式。
 async fn exit_auto_exit_seconds(device: &str, profile_id: &str) -> Option<u64> {
 	let profile = get_selected_profile(device.to_owned()).await.ok()?;
 	if profile.id != profile_id {
@@ -316,7 +411,13 @@ async fn exit_auto_exit_seconds(device: &str, profile_id: &str) -> Option<u64> {
 		.chain(profile.infobars.iter())
 		.flatten()
 		.find(|instance| instance.action.uuid == "com.elgato.streamdeck.profile.backtoparent")
-		.and_then(|instance| crate::folder_nav::parse_auto_exit(&instance.settings))
+		.and_then(|instance| {
+			instance
+				.auto_exit
+				.as_ref()
+				.and_then(|value| crate::folder_nav::parse_auto_exit(&serde_json::json!({ "AutoExit": value })))
+				.or_else(|| crate::folder_nav::parse_auto_exit(&instance.settings))
+		})
 }
 
 /// 返回上一个 profile（Elgato 的「返回上级」）。
@@ -337,6 +438,9 @@ pub async fn back_to_parent_profile(device: String) -> Result<(), Error> {
 }
 
 /// 长按 Exit：一次回到最外层（根页），并清空导航栈。
+///
+/// 如果导航栈是空的（从 GUI、Smart Profile 或插件切进来的文件夹），
+/// 退回当前页组的第一页，而不是让按键看起来「坏了」。
 pub async fn back_to_root_profile(device: String) -> Result<(), Error> {
 	crate::folder_nav::disarm(&device);
 	let root = PROFILE_STACK.lock().ok().and_then(|mut stack| {
@@ -345,9 +449,25 @@ pub async fn back_to_root_profile(device: String) -> Result<(), Error> {
 		stack.clear();
 		root
 	});
-	match root {
-		Some(root) => set_selected_profile(device, root).await,
-		None => Ok(()),
+	if let Some(root) = root {
+		return set_selected_profile(device, root).await;
+	}
+
+	// 栈为空：退到当前页组第一页。
+	let first = {
+		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
+		let current = stores.get_selected_profile(&device)?;
+		stores.page_group(&device, &current).ok().and_then(|pages| pages.first().cloned())
+	};
+	match first {
+		Some(first) => {
+			log::debug!("导航栈为空，长按 Exit 退回页组第一页 {first}");
+			set_selected_profile(device, first).await
+		}
+		None => {
+			log::warn!("导航栈为空且没有页组，长按 Exit 无处可退");
+			Ok(())
+		}
 	}
 }
 
@@ -366,13 +486,10 @@ pub async fn page_position(device: &str, profile: &str) -> Option<crate::page_na
 
 /// 当前页的 1 基页码（`Page Indicator` 用，键面渲染每帧会调）。
 ///
-/// 先读无锁镜像，避免渲染路径去抢 profile 存储的写锁。
+/// 直接读 `set_selected_profile` 在锁内写好的镜像，渲染路径不碰
+/// profile 存储，也就不会因为写锁被占而闪 `1/1`。
 pub fn remembered_page_number(device: &str) -> Option<(usize, usize)> {
-	let current = crate::store::profiles::remembered_selected_page(device)?;
-	let stores = crate::store::profiles::DEVICE_STORES.try_read().ok()?;
-	let pages = stores.page_group_read(device, &current)?;
-	let index = pages.iter().position(|page| page == &current)?;
-	Some((index + 1, pages.len()))
+	crate::store::profiles::remembered_page_number(device)
 }
 
 /// 跳到页组里的指定页（官方 `page.goto`，0 基 `PageIndex`）。
@@ -380,13 +497,14 @@ pub fn remembered_page_number(device: &str) -> Option<(usize, usize)> {
 /// 越界时返回错误，GUI/动作会给出「目标页不存在」的提示，而不是静默跳到
 /// 别的页——官方帮助中心明确要求无效目标要提示。
 pub async fn goto_page(device: String, index: usize) -> Result<(), Error> {
-	let current = {
+	// 一次拿锁算完「当前页 + 页组」：分两次拿锁时，中间可能有别的任务
+	// 切页，导致按错误的页组解析 PageIndex。
+	let (current, pages) = {
 		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
-		stores.get_selected_profile(&device)?
+		let current = stores.get_selected_profile(&device)?;
+		let pages = stores.page_group(&device, &current)?;
+		(current, pages)
 	};
-	let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
-	let pages = stores.page_group(&device, &current).unwrap_or_default();
-	drop(stores);
 	if pages.is_empty() {
 		return Err(Error::new(format!("{current} 不在任何页组里，无法跳页")));
 	}
@@ -416,18 +534,21 @@ pub async fn current_page_number(device: &str) -> Option<(usize, usize)> {
 /// 迁移后每页是独立 profile 文件，页组记录在 `DeviceConfig.page_groups`，
 /// 这里只在同组内翻，不会串到别的 profile 或文件夹子页。
 pub async fn switch_page(device: String, direction: i32) -> Result<(), Error> {
-	let (profiles, current) = {
+	let (pages, current) = {
 		let mut stores = crate::store::profiles::DEVICE_STORES.write().await;
 		let current = stores.get_selected_profile(&device)?;
-		(stores.page_order(&device, &current)?, current)
+		// 只用页组，不 fallback 到「全部 profile」：文件夹子页 / 独立 profile
+		// 不该靠 Next Page 串到别的页去。
+		let pages = stores.page_group(&device, &current)?;
+		(pages, current)
 	};
 
-	if profiles.len() < 2 {
+	if pages.len() < 2 {
 		return Ok(());
 	}
 
-	let index = profiles.iter().position(|page| *page == current).unwrap_or(0);
-	let Some(position) = crate::page_nav::PagePosition::from_index(index, profiles.len()) else {
+	let index = pages.iter().position(|page| *page == current).unwrap_or(0);
+	let Some(position) = crate::page_nav::PagePosition::from_index(index, pages.len()) else {
 		return Ok(());
 	};
 	let next = if direction >= 0 {
@@ -435,7 +556,7 @@ pub async fn switch_page(device: String, direction: i32) -> Result<(), Error> {
 	} else {
 		position.previous()
 	};
-	match next.and_then(|next| profiles.get(next).cloned()) {
+	match next.and_then(|next| pages.get(next).cloned()) {
 		Some(target) => set_selected_profile(device, target).await,
 		None => Ok(()),
 	}

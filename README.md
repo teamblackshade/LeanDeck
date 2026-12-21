@@ -21,7 +21,7 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
 - **Action editor**: When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it. Open Application has fields for the app path, arguments, foreground behavior, and long-press behavior. Open Application follows the Start Menu shortcut when an app changes its executable name.
 - **Key appearance**: Select a key, then set the title, title color, title alignment, font size, background color, and icon scale. You can select a custom icon file or clear the override. Two-state actions have a state selector. LeanDeck saves these values to the profile and redraws the key.
 - **Quick-launch keys**: An Open Application key shows its title at the bottom of the key. If the app is already open, a short press has no effect. LeanDeck does not bring the window to the front. A long press quits the app.
-- **Pages and folders**: Go to Page and Page Indicator work with the page group. Exit returns to the parent folder on a short press. A long press returns to the root page. A folder can auto-exit after 0 to 60 seconds of no key presses.
+- **Pages and folders**: Go to Page and Page Indicator work with the page group. Exit returns to the parent folder on a short press. A long press returns to the root page. A folder can auto-exit after 0 to 60 seconds of no key presses. Renaming a page keeps it in the page group. LeanDeck places a page copy right after the original. A profile holds at most 10 pages.
 - **Profile archive**: Export one profile to a `.streamDeckProfile` file and import it on another device or machine. Images stay in the archive.
 - **Multi Action family**: LeanDeck has Multi Action, Multi Action Switch, Random Action, and Delay. The child list supports add, delete, and up or down movement. Each child has two delays: Virtual Key Press and Next Action. A child with two states has an output state selector. Multi Actions do not change the saved state of a child. Multi Action Switch alternates between the primary and secondary sequences. Random Action runs one child at a time. Built-in child actions run directly.
 - **Encoders, touch strip, and info bar**: LeanDeck shows encoder and info bar slots below the key grid. These slots are for Stream Deck Plus, Plus XL, and Neo devices. Select a slot, then click an action to place it. You can also drag an action to the slot. You can copy, delete, or edit the action. Neo touch points have their own row. Drag a slot with an action to an empty slot to move it. Drag it to an occupied slot to swap the two actions.
@@ -46,7 +46,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.6-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.7-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Exit LeanDeck from the tray if it is open.
 3. Run the installer. It installs for the current user and does not need administrator rights.
 4. Start LeanDeck from the Start menu or the desktop shortcut.
@@ -69,10 +69,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.6 LeanDeck.nsi
+makensis /DVERSION=1.0.7 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.6-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.7-x64-setup.exe`.
 
 The workspace has two crates:
 

@@ -150,6 +150,7 @@ pub async fn encoder_change(event: PayloadEvent<TicksPayload>) -> Result<(), any
 	if crate::device_sleep::note_activity(&event.payload.device).await.unwrap_or(false) {
 		return Ok(());
 	}
+	crate::folder_nav::note_activity(&event.payload.device);
 	crate::events::outbound::encoder::dial_rotate(&event.payload.device, event.payload.position, event.payload.ticks).await
 }
 
@@ -157,6 +158,7 @@ pub async fn encoder_down(event: PayloadEvent<PressPayload>) -> Result<(), anyho
 	if crate::device_sleep::note_activity(&event.payload.device).await.unwrap_or(false) {
 		return Ok(());
 	}
+	crate::folder_nav::note_activity(&event.payload.device);
 	crate::events::outbound::encoder::dial_press(&event.payload.device, "dialDown", event.payload.position).await
 }
 
@@ -164,6 +166,7 @@ pub async fn encoder_up(event: PayloadEvent<PressPayload>) -> Result<(), anyhow:
 	if crate::device_sleep::note_activity(&event.payload.device).await.unwrap_or(false) {
 		return Ok(());
 	}
+	crate::folder_nav::note_activity(&event.payload.device);
 	crate::events::outbound::encoder::dial_press(&event.payload.device, "dialUp", event.payload.position).await
 }
 
@@ -181,6 +184,7 @@ pub async fn touchscreen_press(event: PayloadEvent<TouchscreenPressPayload>) -> 
 	if crate::device_sleep::note_activity(&event.payload.device).await.unwrap_or(false) {
 		return Ok(());
 	}
+	crate::folder_nav::note_activity(&event.payload.device);
 	crate::events::outbound::encoder::touch_tap(&event.payload.device, event.payload.position, event.payload.x, event.payload.y, event.payload.hold).await
 }
 

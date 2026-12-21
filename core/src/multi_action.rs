@@ -137,6 +137,7 @@ mod tests {
             override_state,
             multi_action_delays: None,
             sequence,
+            auto_exit: None,
         }
     }
 

@@ -338,6 +338,7 @@ mod tests {
             override_state: None,
             multi_action_delays: None,
             sequence: 0,
+            auto_exit: None,
         };
 
         let s = shanghai();

@@ -75,7 +75,12 @@ fn render_object(ui: &mut egui::Ui, schema: &Value, value: &mut Value, changed: 
         // 对象类型：用可折叠分组，递归渲染
         if prop_schema.get("type").and_then(|t| t.as_str()) == Some("object") {
             let entry = obj.entry(key.clone()).or_insert_with(|| Value::Object(Default::default()));
-            // 分组自己的 `$hideLayer` 是官方 PI 的图层开关：true 表示隐藏。
+            // 只有 schema 自己声明了 `$hideLayer` 才显示图层开关，
+            // 否则会把 `$hideLayer` 写进无关设置（官方 PI 也不会这么做）。
+            let declares_hide_layer = prop_schema
+                .get("properties")
+                .and_then(|properties| properties.get("$hideLayer"))
+                .is_some();
             let mut visible = !entry
                 .get("$hideLayer")
                 .and_then(Value::as_bool)
@@ -84,10 +89,11 @@ fn render_object(ui: &mut egui::Ui, schema: &Value, value: &mut Value, changed: 
                 .id_salt(key)
                 .default_open(visible)
                 .show(ui, |ui| {
-                    if ui
-                        .checkbox(&mut visible, "显示此图层")
-                        .on_hover_text("对应 schema 的 $hideLayer：关闭后整层隐藏")
-                        .changed()
+                    if declares_hide_layer
+                        && ui
+                            .checkbox(&mut visible, "显示此图层")
+                            .on_hover_text("对应 schema 的 $hideLayer：关闭后整层隐藏")
+                            .changed()
                         && let Some(map) = entry.as_object_mut()
                     {
                         map.insert("$hideLayer".to_owned(), Value::Bool(!visible));
@@ -388,6 +394,21 @@ mod tests {
 
         let shown = json!({ "date": { "$hideLayer": false } });
         assert!(!shown["date"]["$hideLayer"].as_bool().unwrap());
+    }
+
+    /// 没声明 `$hideLayer` 的分组不能长出图层开关，否则会污染设置。
+    #[test]
+    fn groups_without_hide_layer_declare_no_toggle() {
+        let with = json!({
+            "type": "object",
+            "properties": { "$hideLayer": { "type": "boolean" } }
+        });
+        let without = json!({
+            "type": "object",
+            "properties": { "Delay": { "type": "integer" } }
+        });
+        assert!(with["properties"].get("$hideLayer").is_some());
+        assert!(without["properties"].get("$hideLayer").is_none());
     }
 
     /// array of string 应能识别。

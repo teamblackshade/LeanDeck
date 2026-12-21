@@ -112,6 +112,9 @@ struct V3Action {
 	/// 官方父动作上的双延迟数组（字段形状未文档化，做容错解析）。
 	#[serde(default, rename = "MultiActionDelays")]
 	multi_action_delays: Option<serde_json::Value>,
+	/// 官方 Exit 动作上的 Auto Exit 设置，与 `Settings` 平级。
+	#[serde(default, rename = "AutoExit")]
+	auto_exit: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -795,6 +798,7 @@ fn convert_action(
 		override_state: normalize_override_state(action.override_state, states.len()),
 		multi_action_delays,
 		sequence: 0,
+		auto_exit: action.auto_exit.clone(),
 	})
 }
 
@@ -1033,6 +1037,27 @@ mod tests {
 			children.iter().map(|c| c.context.index).collect::<Vec<_>>(),
 			vec![1, 2, 3],
 			"child contexts must stay unique and separate from the parent"
+		);
+	}
+
+	#[test]
+	fn migration_preserves_auto_exit_on_exit_action() {
+		// 官方落盘：AutoExit 是 Exit 动作对象上与 Settings 平级的字段。
+		let action: V3Action = serde_json::from_value(serde_json::json!({
+			"Name": "Exit",
+			"UUID": "com.elgato.streamdeck.profile.backtoparent",
+			"Settings": {},
+			"States": [{}],
+			"AutoExit": { "Delay": 10, "Enabled": true }
+		}))
+		.unwrap();
+		let instance = convert_action(&action, "sd-test", "p", 0).expect("exit should convert");
+		let auto_exit = instance.auto_exit.expect("AutoExit 不能丢");
+		assert_eq!(auto_exit["Delay"], 10);
+		assert_eq!(auto_exit["Enabled"], true);
+		assert_eq!(
+			crate::folder_nav::parse_auto_exit(&serde_json::json!({ "AutoExit": auto_exit })),
+			Some(10)
 		);
 	}
 

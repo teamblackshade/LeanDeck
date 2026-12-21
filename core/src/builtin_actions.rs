@@ -25,6 +25,14 @@
 
 use crate::shared::ActionContext;
 
+/// 内置动作执行失败时给用户一个可见提示（GUI 会显示在顶栏）。
+fn alert(message: &str) {
+	crate::ui().emit(
+		"show_alert",
+		serde_json::json!({ "title": "LeanDeck", "message": message }),
+	);
+}
+
 /// 判断一个 UUID 是否由内置动作处理。
 pub fn handles(uuid: &str) -> bool {
 	uuid.starts_with("com.elgato.streamdeck.")
@@ -102,18 +110,16 @@ pub async fn execute(instance: &crate::shared::ActionInstance) -> anyhow::Result
 			Ok(true)
 		}
 		"com.elgato.streamdeck.page.goto" => {
-			// 官方 `PageIndex` 是 0 基；越界时给出提示而不是静默跳转。
-			let index = settings
-				.get("PageIndex")
-				.and_then(crate::page_nav::parse_page_index)
-				.ok_or_else(|| anyhow::anyhow!("Go to Page 没有设置 PageIndex"))?;
-			match crate::events::frontend::profiles::goto_page(instance.context.device.clone(), index).await {
-				Ok(()) => Ok(true),
-				Err(error) => {
-					log::warn!("Go to Page 失败（PageIndex {index}）: {error}");
-					Ok(true)
-				}
+			// 官方 `PageIndex` 是 0 基；越界时给出可见提示，而不是静默跳转。
+			let Some(index) = settings.get("PageIndex").and_then(crate::page_nav::parse_page_index) else {
+				alert("Go to Page 没有设置目标页");
+				return Ok(true);
+			};
+			if let Err(error) = crate::events::frontend::profiles::goto_page(instance.context.device.clone(), index).await {
+				log::warn!("Go to Page 失败（PageIndex {index}）: {error}");
+				alert(&format!("Go to Page 失败：{error}"));
 			}
+			Ok(true)
 		}
 		"com.elgato.streamdeck.page.indicator" => Ok(true),
 		_ => Ok(false),
@@ -603,6 +609,8 @@ async fn brightness_key(context: &ActionContext, settings: &serde_json::Value) -
 
 async fn open_child_profile(context: &ActionContext, settings: &serde_json::Value) -> anyhow::Result<()> {
 	let Some((device, profile, page_index)) = resolve_switch_profile(settings, &context.device) else {
+		// 目标设备没连上、或没填 ProfileUUID：给出提示，不要静默失败。
+		alert("Switch Profile 的目标设备未连接，或没有设置目标 Profile");
 		return Ok(());
 	};
 
@@ -610,8 +618,11 @@ async fn open_child_profile(context: &ActionContext, settings: &serde_json::Valu
 	// 前者会把当前 profile 压进导航栈，子页里的「返回上级」才能工作。
 	crate::events::frontend::profiles::navigate_to_profile(device.clone(), profile).await?;
 	// 官方「Switch Profile」可以同时指定 PageIndex（0 基）。
-	if let Some(page_index) = page_index {
-		let _ = crate::events::frontend::profiles::goto_page(device, page_index).await;
+	if let Some(page_index) = page_index
+		&& let Err(error) = crate::events::frontend::profiles::goto_page(device, page_index).await
+	{
+		log::warn!("Switch Profile 的 PageIndex {page_index} 无效: {error}");
+		alert(&format!("Switch Profile 失败：{error}"));
 	}
 	Ok(())
 }
@@ -632,13 +643,18 @@ fn resolve_switch_profile(settings: &serde_json::Value, current_device: &str) ->
 		.map(strip_quotes)
 		.filter(|device| !device.is_empty());
 	let device = match configured_device {
+		// 显式指定了设备就必须真的连着，不能静默改成当前设备——
+		// 跨设备切换时那会切错板子。
 		Some(device) if crate::shared::DEVICES.contains_key(device) => device.to_owned(),
-		_ => current_device.to_owned(),
+		Some(device) => {
+			log::warn!("Switch Profile 的目标设备 {device} 未连接");
+			return None;
+		}
+		None => current_device.to_owned(),
 	};
 	let page_index = settings.get("PageIndex").and_then(crate::page_nav::parse_page_index);
 	Some((device, profile.to_owned(), page_index))
 }
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -654,10 +670,10 @@ mod tests {
 	}
 
 	#[test]
-	fn switch_profile_ignores_unknown_device() {
+	fn switch_profile_rejects_a_disconnected_target_device() {
+		// 显式指定了没连着的设备：必须放弃，而不是静默切当前设备。
 		let settings = json!({ "ProfileUUID": "Folder", "DeviceUUID": "sd-missing" });
-		let (device, _, _) = resolve_switch_profile(&settings, "sd-current").unwrap();
-		assert_eq!(device, "sd-current");
+		assert!(resolve_switch_profile(&settings, "sd-current").is_none());
 	}
 
 	#[test]
@@ -828,6 +844,7 @@ mod tests {
 			override_state: None,
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 		};
 
 		let before = count_processes(&name);

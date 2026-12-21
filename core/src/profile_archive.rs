@@ -579,6 +579,7 @@ mod tests {
 			override_state: None,
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 		}
 	}
 
@@ -601,6 +602,7 @@ mod tests {
 			override_state: Some(1),
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 			..instance("com.test.child", "Child A", 4, 0, vec![state(&child_image, "child-a")])
 		};
 		let child_b = ActionInstance {

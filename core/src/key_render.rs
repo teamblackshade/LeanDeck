@@ -507,14 +507,44 @@ fn is_clock(instance: &ActionInstance) -> bool {
 /// 官方帮助中心说明它「显示当前 profile 的页码，无需配置」，所以这里不读
 /// 用户标题，直接用页组位置。没有页组信息时显示 `1/1`。
 fn render_page_indicator(instance: &ActionInstance) -> RgbaImage {
+    let state = instance
+        .states
+        .get(instance.current_state as usize)
+        .or_else(|| instance.states.first());
     let mut canvas = RgbaImage::new(render::KEY_SIZE, render::KEY_SIZE);
+
+    // 背景：尊重用户设置的背景色，没有就用默认深灰。
+    let background = state
+        .and_then(|state| render::parse_colour(&state.background_colour))
+        .filter(|colour| *colour != Rgba([0, 0, 0, 255]))
+        .unwrap_or(DEFAULT_KEY_BACKGROUND);
     for pixel in canvas.pixels_mut() {
-        *pixel = DEFAULT_KEY_BACKGROUND;
+        *pixel = background;
+    }
+
+    // 用户自己配了图就先用图（官方也允许给 Page Indicator 换图）。
+    let image_source = state.and_then(|state| {
+        state
+            .image_override
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .or(Some(state.image.as_str()))
+            .filter(|path| !path.trim().is_empty())
+    });
+    if let Some(source) = image_source
+        && let Ok(bytes) = crate::image_source::resolve_image_bytes(source)
+        && let Ok(picture) = image::load_from_memory(&bytes)
+    {
+        let scale = state.map(|state| state.image_scale).filter(|scale| *scale > 0).unwrap_or(100);
+        draw_picture_at(&mut canvas, &picture, scale, false);
     }
 
     let (current, total) = crate::events::frontend::profiles::remembered_page_number(&instance.context.device)
         .unwrap_or((1, 1));
-    let title = format!("{current}/{total}");
+    let title = crate::page_nav::indicator_title(crate::page_nav::PagePosition {
+        index: current.saturating_sub(1),
+        total,
+    });
 
     let padding = render::KEY_SIZE as f32 * 0.08;
     let max_width = render::KEY_SIZE as f32 - padding * 2.0;
@@ -523,12 +553,15 @@ fn render_page_indicator(instance: &ActionInstance) -> RgbaImage {
         px *= 0.92;
     }
 
+    let colour = state
+        .and_then(|state| render::parse_colour(&state.colour))
+        .unwrap_or(Rgba([236, 242, 250, 255]));
     render::draw_text(
         &mut canvas,
         &TextSpec {
             text: &title,
             px,
-            colour: Rgba([236, 242, 250, 255]),
+            colour,
             stroke_colour: Rgba([0, 0, 0, 255]),
             stroke_px: 0.0,
             align: Align::Middle,
@@ -784,6 +817,7 @@ mod tests {
             override_state: None,
             multi_action_delays: None,
             sequence: 0,
+            auto_exit: None,
         }
     }
 

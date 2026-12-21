@@ -789,6 +789,24 @@ impl LeanDeckApp {
             leandeck_core::events::frontend::profiles::get_page_group(&device, &current).await
         });
 
+        // 官方每个 profile 最多 10 页；超出时拒绝，不静默截断。
+        if group.len() >= 10 {
+            self.error(format!(
+                "每个 profile 最多 10 页，当前页组已有 {} 页",
+                group.len()
+            ));
+            // 已经建好的空 profile 不要留下垃圾。
+            let _ = rt.block_on(async {
+                leandeck_core::events::frontend::profiles::delete_profile(
+                    device.clone(),
+                    name.clone(),
+                )
+                .await
+            });
+            self.reload_profiles();
+            return;
+        }
+
         let mut next = if group.is_empty() && !current.is_empty() {
             vec![current]
         } else {
@@ -915,6 +933,11 @@ impl LeanDeckApp {
                             });
                         }
                     }
+                    dirty = true;
+                    reload_profiles = true;
+                }
+                "selected_profile" => {
+                    // 硬件翻页 / Go to Page：core 已切好 profile，这里只需重读快照。
                     dirty = true;
                     reload_profiles = true;
                 }
@@ -1182,13 +1205,21 @@ impl LeanDeckApp {
                                 match rt.block_on(async {
                                     leandeck_core::events::frontend::profiles::rename_profile(
                                         device.clone(),
-                                        base,
+                                        base.clone(),
                                         target.clone(),
                                         true,
                                     )
                                     .await
                                 }) {
                                     Ok(()) => {
+                                        let rt_pages = crate::rt().clone();
+                                        rt_pages.block_on(
+                                            leandeck_core::events::frontend::profiles::insert_page_after(
+                                                &device,
+                                                &base,
+                                                &target,
+                                            ),
+                                        );
                                         self.reload_profiles();
                                         self.switch_to_profile(device, target.clone());
                                         self.note(format!("已复制为 {target}"));
@@ -1240,10 +1271,10 @@ impl LeanDeckApp {
                                 let rt = crate::rt().clone();
                                 match rt.block_on(async {
                                     leandeck_core::events::frontend::profiles::rename_profile(
-                                        device,
+                                        device.clone(),
                                         current.clone(),
                                         target.clone(),
-                                        true,
+                                        false,
                                     )
                                     .await
                                 }) {
@@ -1251,6 +1282,7 @@ impl LeanDeckApp {
                                         self.renaming = false;
                                         self.rename_buffer.clear();
                                         self.reload_profiles();
+                                        self.switch_to_profile(device, target.clone());
                                         self.note(format!("已改名为 {target}"));
                                     }
                                     Err(e) => self.error(format!("改名失败: {}", e.description)),

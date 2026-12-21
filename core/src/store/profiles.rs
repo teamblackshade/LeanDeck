@@ -47,6 +47,7 @@ mod tests {
 			override_state: None,
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 		}
 	}
 
@@ -496,6 +497,25 @@ pub static DEVICE_STORES: LazyLock<RwLock<DeviceStores>> = LazyLock::new(|| RwLo
 /// 大锁竞争，所以不会造成同样的饥饿。
 pub static SELECTED_PAGES: LazyLock<std::sync::RwLock<HashMap<String, String>>> =
 	LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// 页码镜像：`设备 → (当前页 1 基, 总页数)`。
+///
+/// 由 `set_selected_profile` 在已经持有写锁时算好，渲染路径直接读，
+/// 不再去抢 `DEVICE_STORES` 的写锁（抢不到会让 Page Indicator 闪 `1/1`）。
+pub static PAGE_NUMBERS: LazyLock<std::sync::RwLock<HashMap<String, (usize, usize)>>> =
+	LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+/// 更新页码镜像。切页成功时由 `set_selected_profile` 调用。
+pub fn remember_page_number(device: &str, current: usize, total: usize) {
+	if let Ok(mut map) = PAGE_NUMBERS.write() {
+		map.insert(device.to_owned(), (current, total));
+	}
+}
+
+/// 读页码镜像。
+pub fn remembered_page_number(device: &str) -> Option<(usize, usize)> {
+	PAGE_NUMBERS.read().ok()?.get(device).copied()
+}
 
 /// 更新无锁镜像。切页成功时由 `set_selected_profile` 调用。
 pub fn remember_selected_page(device: &str, profile: &str) {

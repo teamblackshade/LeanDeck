@@ -40,6 +40,7 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 			override_state: None,
 			multi_action_delays: None,
 			sequence,
+			auto_exit: None,
 		};
 		children.push(instance.clone());
 
@@ -78,6 +79,7 @@ pub async fn create_instance(app: &dyn crate::UiSink, mut action: Action, contex
 			override_state: None,
 			multi_action_delays: None,
 			sequence: 0,
+			auto_exit: None,
 		};
 
 		*slot = Some(instance.clone());
