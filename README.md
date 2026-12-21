@@ -31,6 +31,7 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
 - **Plugin files**: The Plugins tab can import Elgato plugins. It can also install a `.streamDeckPlugin` archive from a file. You can reload or remove a plugin.
 - **Autostart**: You can start LeanDeck automatically when you sign in to Windows. LeanDeck uses a shortcut in the Windows Startup folder.
 - **Tray behavior**: When you close the window, LeanDeck stays in the tray. While the window is hidden, LeanDeck trims the working sets of its process and its plugin processes.
+- **Runtime stability**: The plugin HTTP server and foreground-app detection no longer block the async runtime. Page switches stay responsive.
 
 ![Plugins tab](docs/screenshots/plugins.png)
 
@@ -46,7 +47,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.8-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.9-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Exit LeanDeck from the tray if it is open.
 3. Run the installer. It installs for the current user and does not need administrator rights.
 4. Start LeanDeck from the Start menu or the desktop shortcut.
@@ -69,10 +70,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.8 LeanDeck.nsi
+makensis /DVERSION=1.0.9 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.8-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.9-x64-setup.exe`.
 
 The workspace has two crates:
 

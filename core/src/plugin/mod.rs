@@ -426,22 +426,32 @@ pub async fn deactivate_plugin(_app: &dyn crate::UiSink, uuid: &str) -> Result<(
 
 	crate::application_watcher::stop_monitoring(uuid).await;
 
-	if let Some(instance) = INSTANCES.lock().await.remove(uuid) {
-		STARTING.lock().await.remove(uuid);
-		match instance {
-			PluginInstance::Webview => {
-				// core 不托管 webview 窗口，由 UI 层负责关闭。
-				log::debug!("webview 插件 {uuid} 已从 core 注销，窗口由 UI 层关闭");
-			}
-			PluginInstance::Node(mut child) | PluginInstance::Wine(mut child) | PluginInstance::Native(mut child) => {
+	// 不要写成 `if let Some(instance) = INSTANCES.lock().await.remove(uuid)`：
+	// 条件里的临时 MutexGuard 会活到整个 if let 块结束，随后再取 STARTING 就与
+	// ensure_plugin_started 中「STARTING → INSTANCES」形成 AB-BA 死锁。
+	let removed = { INSTANCES.lock().await.remove(uuid) };
+	let Some(instance) = removed else {
+		return Err(anyhow!("instance of plugin {} not found", uuid));
+	};
+	STARTING.lock().await.remove(uuid);
+	match instance {
+		PluginInstance::Webview => {
+			// core 不托管 webview 窗口，由 UI 层负责关闭。
+			log::debug!("webview 插件 {uuid} 已从 core 注销，窗口由 UI 层关闭");
+		}
+		PluginInstance::Node(child) | PluginInstance::Wine(child) | PluginInstance::Native(child) => {
+			// Child::kill/wait 是同步阻塞调用；插件退出慢时不能占着 Tokio worker。
+			tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+				let mut child = child;
 				child.kill()?;
 				child.wait()?;
-			}
+				Ok(())
+			})
+			.await
+			.map_err(|error| anyhow!("stop plugin {uuid} join error: {error}"))??;
 		}
-		Ok(())
-	} else {
-		Err(anyhow!("instance of plugin {} not found", uuid))
 	}
+	Ok(())
 }
 
 #[cfg(windows)]
@@ -606,7 +616,8 @@ pub async fn start_plugins_in(dir: &std::path::Path) {
 		// 已经在跑、或已登记清单由按需策略管理的，不在这里抢跑。
 		// PENDING 里的插件会在当前页用到它时被 ensure_plugin_started 拉起；
 		// 这里若一并 eager spawn，等于导入一次就把所有插件全常驻了。
-		if INSTANCES.lock().await.contains_key(&uuid) || PENDING.read().await.contains_key(&uuid) {
+		let running = { INSTANCES.lock().await.contains_key(&uuid) };
+		if running || PENDING.read().await.contains_key(&uuid) {
 			continue;
 		}
 
@@ -659,8 +670,16 @@ pub fn profile_plugins(profile: &crate::shared::Profile) -> std::collections::Ha
 /// 插件在这里才真正 spawn；清单登记是异步的，刚启动那几百毫秒里会
 /// 短暂等待它落位。
 pub async fn ensure_plugin_started(uuid: &str) -> bool {
-	if INSTANCES.lock().await.contains_key(uuid) || STARTING.lock().await.contains(uuid) {
-		return true;
+	// 锁顺序固定为 INSTANCES → STARTING，与 deactivate_plugin 一致。
+	{
+		let instances = INSTANCES.lock().await;
+		if instances.contains_key(uuid) {
+			return true;
+		}
+		let starting = STARTING.lock().await;
+		if starting.contains(uuid) {
+			return true;
+		}
 	}
 	let Some(tx) = SPAWNER.get().cloned() else {
 		return false;
@@ -679,11 +698,14 @@ pub async fn ensure_plugin_started(uuid: &str) -> bool {
 	};
 
 	{
-		let mut starting = STARTING.lock().await;
-		if starting.contains(uuid) || INSTANCES.lock().await.contains_key(uuid) {
+		let instances = INSTANCES.lock().await;
+		if instances.contains_key(uuid) {
 			return true;
 		}
-		starting.insert(uuid.to_owned());
+		let mut starting = STARTING.lock().await;
+		if !starting.insert(uuid.to_owned()) {
+			return true;
+		}
 	}
 
 	let started = std::time::Instant::now();
@@ -840,7 +862,8 @@ async fn init_websocket_server() {
 	}
 
 	while let Ok((stream, _)) = listener.accept().await {
-		accept_connection(stream).await;
+		// 每个连接独立握手；一个插件连上后不发送注册消息，不能挡住其它插件连接。
+		tokio::spawn(accept_connection(stream));
 	}
 }
 
@@ -854,10 +877,19 @@ async fn accept_connection(stream: TcpStream) {
 		}
 	};
 
-	let Ok(register_event) = socket.next().await.unwrap() else {
+	let register_event = match socket.next().await {
+		Some(Ok(message)) => message,
+		Some(Err(error)) => {
+			warn!("Failed to read plugin WebSocket registration: {error}");
+			return;
+		}
+		None => return,
+	};
+	let Ok(text) = register_event.clone().into_text() else {
+		warn!("Plugin WebSocket registration was not a text message");
 		return;
 	};
-	match serde_json::from_str(&register_event.clone().into_text().unwrap()) {
+	match serde_json::from_str(&text) {
 		Ok(event) => crate::events::register_plugin(event, socket).await,
 		Err(_) => {
 			let _ = crate::events::inbound::process_incoming_message(Ok(register_event), "", false).await;

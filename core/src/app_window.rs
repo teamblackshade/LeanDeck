@@ -38,7 +38,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_GETTEXT,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -65,11 +65,21 @@ mod imp {
         }
 
         // 只看有标题的顶层窗口，避免把工具窗口当成主窗口。
+        // 不能用无超时的 GetWindowTextW：它给别的线程窗口发 WM_GETTEXT，窗口无响应时会卡死。
         let mut title = [0u16; 512];
-        let len = unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32)
+        let mut copied: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                title.len(),
+                title.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                50,
+                &mut copied,
+            )
         };
-        if len == 0 {
+        if ok == 0 || copied == 0 {
             return 1;
         }
 

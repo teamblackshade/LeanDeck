@@ -1,6 +1,6 @@
 [package]
 name = "leandeck-core"
-version = "1.0.8"
+version = "1.0.9"
 description = "LeanDeck core: Stream Deck device control, plugin hosting, profiles"
 authors = ["Team Blackshade"]
 license = "GPL-3.0-or-later"
@@ -76,4 +76,5 @@ windows-sys = { version = "0.61", features = [
     # 托盘隐藏时修剪插件子进程工作集
     "Win32_System_Threading",
     "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
 ] }
