@@ -9,15 +9,16 @@
 //! │ 设备 ⌄                                     │ [键] [插件]   │
 //! │ 页   ⌄                    搜索  ⚙  ☰       │  动作库       │
 //! ├────────────────────────────────────────────┤               │
-//! │                                            │               │
 //! │            8×4 键格（居中）                 │               │
-//! │                                            │               │
 //! │            ★ 1 2 3 +                       │               │
 //! │        选择要配置操作的按键。               │               │
-//! ├────────────────────────────────────────────┴───────────────┤
-//! │ 按键详细设置（选中按键时展开，拖动上沿可调整高度）          │
-//! └────────────────────────────────────────────────────────────┘
+//! ├────────────────────────────────────────────┤               │
+//! │ 按键详细设置（只占左侧设备区，拖动上沿）   │               │
+//! └────────────────────────────────────────────┴───────────────┘
 //! ```
+//!
+//! 按键详情面板通过 `TopBottomPanel::show_inside` 嵌在左侧设备区内部，
+//! 右侧动作库/插件栏是独立的 `SidePanel`，始终保持整列高度。
 //!
 //! ## 内存设计
 //!
@@ -55,15 +56,17 @@ enum RightTab {
     Plugins,
 }
 
-/// 底部按键详情面板：横跨整个窗口底部，选中按键/旋钮后展开，可拖动上沿调整高度。
+/// 按键详情面板：只嵌在左侧设备区内部，选中按键/旋钮后展开，可拖动上沿调整高度。
+///
+/// 高度按**左侧设备区自己的可用高度**计算，和右侧动作库/插件栏互不影响。
 const KEY_DETAILS_PANEL_ID: &str = "key_details_panel";
 const KEY_DETAILS_SCROLL_ID: &str = "key_editor_scroll";
 const KEY_DETAILS_DEFAULT_HEIGHT: f32 = 300.0;
 const KEY_DETAILS_CONTAINER_HEIGHT: f32 = 360.0;
-const KEY_DETAILS_MIN_HEIGHT: f32 = 160.0;
-const KEY_DETAILS_MAX_HEIGHT: f32 = 640.0;
-/// 底部面板展开时，给上方键格、分页栏和旋钮/触摸区预留的最小高度。
-const KEY_DETAILS_GRID_RESERVE: f32 = 200.0;
+const KEY_DETAILS_MIN_HEIGHT: f32 = 150.0;
+const KEY_DETAILS_MAX_HEIGHT: f32 = 720.0;
+/// 面板展开时，左侧设备区上方仍要留给键格、分页栏和旋钮/触摸区的最小高度。
+const KEY_DETAILS_GRID_RESERVE: f32 = 160.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct KeyDetailsPanelLayout {
@@ -72,8 +75,9 @@ struct KeyDetailsPanelLayout {
     max_height: f32,
 }
 
-fn key_details_panel_layout(is_container: bool, screen_height: f32) -> KeyDetailsPanelLayout {
-    let max_height = (screen_height - KEY_DETAILS_GRID_RESERVE).clamp(260.0, KEY_DETAILS_MAX_HEIGHT);
+fn key_details_panel_layout(is_container: bool, area_height: f32) -> KeyDetailsPanelLayout {
+    // 只按左侧设备区自己的高度算：右侧动作库/插件栏不参与，也不会被压缩。
+    let max_height = (area_height - KEY_DETAILS_GRID_RESERVE).clamp(KEY_DETAILS_MIN_HEIGHT, KEY_DETAILS_MAX_HEIGHT);
     let preferred = if is_container {
         KEY_DETAILS_CONTAINER_HEIGHT
     } else {
@@ -101,7 +105,7 @@ fn multi_action_bottom_reserve(ui: &egui::Ui) -> f32 {
 }
 
 fn show_key_details_panel<R>(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     layout: KeyDetailsPanelLayout,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
@@ -110,7 +114,7 @@ fn show_key_details_panel<R>(
         .default_height(layout.default_height)
         .min_height(layout.min_height)
         .max_height(layout.max_height)
-        .show(ctx, |ui| {
+        .show_inside(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(KEY_DETAILS_SCROLL_ID)
                 .auto_shrink([false, false])
@@ -1547,7 +1551,7 @@ impl LeanDeckApp {
         ui.add_space(5.0);
     }
 
-    /// 右侧面板：「键」是动作库，「插件」是插件管理。按键属性已移到整个页面下方。
+    /// 右侧面板：「键」是动作库，「插件」是插件管理。按键属性在左侧设备区底部的面板里。
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1563,8 +1567,11 @@ impl LeanDeckApp {
         }
     }
 
-    /// 选中按键/旋钮后，在整个页面底部展开详细设置；未选中时收起，把高度还给键格。
-    fn key_details_panel(&mut self, ctx: &egui::Context) {
+    /// 选中按键/旋钮后，在**左侧设备区**底部展开详细设置；未选中时收起，把高度还给键格。
+    ///
+    /// 面板用 `show_inside` 挂在左侧区域内部，高度只按该区域自己的可用高度计算；
+    /// 右侧动作库/插件栏是独立的 `SidePanel`，始终保持整列高度，两者互不影响。
+    fn key_details_panel(&mut self, ui: &mut egui::Ui) {
         if self.editor.is_none() {
             return;
         }
@@ -1572,8 +1579,8 @@ impl LeanDeckApp {
             .editor
             .as_ref()
             .is_some_and(|editor| leandeck_core::multi_action::is_container(&editor.instance.action.uuid));
-        let layout = key_details_panel_layout(is_container, ctx.screen_rect().height());
-        show_key_details_panel(ctx, layout, |ui| self.editor_panel(ui));
+        let layout = key_details_panel_layout(is_container, ui.available_height());
+        show_key_details_panel(ui, layout, |ui| self.editor_panel(ui));
     }
 
     fn devices_page(&mut self, ui: &mut egui::Ui) {
@@ -4383,9 +4390,7 @@ impl eframe::App for LeanDeckApp {
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| self.top_bar(ui));
 
         if self.tab == Tab::Deck {
-            // 底部设置面板必须先于右侧栏声明：egui 按声明顺序分配区域，
-            // 这样面板横跨整个窗口底部，右侧动作库/插件栏位于它的上方。
-            self.key_details_panel(ctx);
+            // 右侧动作库 / 插件栏独立占一整列，高度不受左侧按键设置面板影响。
             egui::SidePanel::right("right_panel")
                 .resizable(true)
                 .default_width(300.0)
@@ -4398,7 +4403,10 @@ impl eframe::App for LeanDeckApp {
             ui.add_space(4.0);
             match self.tab {
                 Tab::Deck => {
-                    // 底部面板展开后中间区域会变矮；滚动区保证小窗口或带旋钮/触摸点的设备
+                    // 按键设置面板只嵌在左侧设备区内部（`show_inside`），高度按左侧
+                    // 区域自己的可用高度计算；右侧栏已先声明，保持整列高度不受影响。
+                    self.key_details_panel(ui);
+                    // 面板展开后键格区会变矮；滚动区保证小窗口或带旋钮/触摸点的设备
                     // 仍能滚到分页栏和辅助槽位，不把控件裁掉。
                     egui::ScrollArea::vertical()
                         .id_salt("deck_scroll")
@@ -4959,33 +4967,34 @@ mod tests {
 
     #[test]
     fn key_details_panel_layout_is_taller_but_reserves_grid_space() {
+        // 高度只按左侧设备区自己的可用高度算，与右侧栏无关。
         let regular = key_details_panel_layout(false, 640.0);
         assert_eq!(regular.default_height, 300.0);
-        assert!(regular.default_height > 240.0, "默认高度应比旧右侧栏属性面板更大");
-        assert_eq!(regular.max_height, 440.0);
+        assert_eq!(regular.max_height, 480.0);
+        assert_eq!(regular.min_height, 150.0);
         assert!(
             regular.max_height - regular.default_height >= 120.0,
-            "默认窗口下也应有空间继续拖高底部面板"
+            "默认窗口下也应有空间继续拖高设置面板"
         );
-        assert_eq!(regular.min_height, 160.0);
 
         let container = key_details_panel_layout(true, 1080.0);
         assert_eq!(container.default_height, 360.0);
-        assert_eq!(container.max_height, 640.0);
+        assert_eq!(container.max_height, 720.0);
         assert!(container.max_height > container.default_height);
 
-        let small = key_details_panel_layout(false, 520.0);
-        assert_eq!(small.max_height, 320.0);
-        assert!(small.default_height <= small.max_height);
-        assert!(small.min_height <= small.default_height);
+        let short = key_details_panel_layout(false, 520.0);
+        assert_eq!(short.max_height, 360.0);
+        assert!(short.default_height <= short.max_height);
+        assert!(short.min_height <= short.default_height);
 
         let tiny = key_details_panel_layout(false, 480.0);
-        assert_eq!(tiny.max_height, 280.0);
+        assert_eq!(tiny.max_height, 320.0);
         assert!(tiny.default_height <= tiny.max_height);
     }
 
+    /// 设置面板只嵌在左侧设备区内部：宽度不越过右侧栏，右侧栏保持整列高度。
     #[test]
-    fn key_details_panel_spans_full_window_width_below_right_panel() {
+    fn key_details_panel_stays_inside_left_device_area() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0));
         let layout = key_details_panel_layout(false, screen.height());
@@ -4993,6 +5002,7 @@ mod tests {
         let mut bottom = Rect::NOTHING;
         let mut side = Rect::NOTHING;
         let mut central = Rect::NOTHING;
+        let mut grid = Rect::NOTHING;
 
         for _ in 0..2 {
             let raw = RawInput {
@@ -5006,12 +5016,8 @@ mod tests {
                     })
                     .response
                     .rect;
-                // 和 update() 相同顺序：底部详情面板先于右侧栏声明，才能横跨整窗。
-                bottom = show_key_details_panel(ctx, layout, |ui| {
-                    ui.label("key details");
-                })
-                .response
-                .rect;
+                // 和 update() 相同顺序：右侧栏先声明并独占一整列，
+                // 按键设置面板在左侧 CentralPanel 内部用 `show_inside` 展开。
                 side = egui::SidePanel::right("test_right_panel")
                     .resizable(true)
                     .default_width(300.0)
@@ -5024,22 +5030,37 @@ mod tests {
                     .rect;
                 central = egui::CentralPanel::default()
                     .show(ctx, |ui| {
-                        ui.label("key grid");
+                        bottom = show_key_details_panel(ui, layout, |ui| {
+                            ui.label("key details");
+                        })
+                        .response
+                        .rect;
+                        grid = ui.available_rect_before_wrap();
                     })
                     .response
                     .rect;
             });
         }
 
-        assert!(bottom.is_positive(), "底部设置面板应有可见高度");
-        assert!(bottom.left() <= screen.left() + 1.0, "底部面板应贴住窗口左沿");
-        assert!(bottom.right() >= screen.right() - 1.0, "底部面板应横跨到窗口右沿，而不是只在右侧栏下方");
-        assert!(bottom.width() > side.width() * 2.0, "底部面板应明显宽于右侧栏");
-        assert!(bottom.height() >= layout.default_height - 1.0, "底部面板默认高度应达到设定值");
-        assert!(side.bottom() <= bottom.top() + 0.5, "右侧栏应位于底部面板上方");
-        assert!(central.bottom() <= bottom.top() + 0.5, "中间键格区应位于底部面板上方");
-        assert!(central.right() <= side.left() + 0.5, "右侧栏应仍位于键格右侧");
+        assert!(bottom.is_positive(), "设置面板应可见");
+        assert!(central.is_positive() && side.is_positive(), "键格区与右侧栏应可见");
         assert!(top.bottom() <= side.top() + 0.5, "右侧栏应位于顶栏下方");
+        assert!(bottom.left() >= central.left() - 0.5, "设置面板左沿不应越过左侧设备区");
+        assert!(
+            bottom.right() <= side.left() + 0.5,
+            "设置面板应只占左侧设备区，右沿不得越过右侧栏：panel={bottom:?} side={side:?}"
+        );
+        assert!(bottom.width() <= central.width() + 0.5, "设置面板宽度不应超过左侧设备区");
+        assert!(bottom.height() >= layout.default_height - 1.0, "面板默认高度应达到设定值");
+        assert!(grid.bottom() <= bottom.top() + 0.5, "键格应位于设置面板上方");
+        assert!(
+            side.bottom() >= screen.bottom() - 1.0,
+            "右侧栏应保持整列高度，不被左侧设置面板压缩：side={side:?}"
+        );
+        assert!(
+            side.bottom() > bottom.top() + 1.0,
+            "右侧栏与设置面板互不影响，两者可以垂直重叠"
+        );
     }
 
     #[test]
@@ -5069,20 +5090,30 @@ mod tests {
                 egui::TopBottomPanel::top("test_topbar").show(ctx, |ui| {
                     ui.label("top");
                 });
-                let resp = show_key_details_panel(ctx, layout, |ui| {
-                    viewport_bottom = ui.max_rect().bottom();
-                    let reserve = action_footer_reserve(ui);
-                    let _ = editor.ui_with_bottom_reserve(ui, reserve);
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let _ = ui.button("测试按下");
-                        let _ = ui.button("删除此键");
-                        let _ = ui.button("打开插件面板");
+                egui::SidePanel::right("test_right_panel")
+                    .resizable(true)
+                    .default_width(300.0)
+                    .min_width(240.0)
+                    .max_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label("actions / plugins");
                     });
-                    content_bottom = ui.min_rect().bottom();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = show_key_details_panel(ui, layout, |ui| {
+                        viewport_bottom = ui.max_rect().bottom();
+                        let reserve = action_footer_reserve(ui);
+                        let _ = editor.ui_with_bottom_reserve(ui, reserve);
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let _ = ui.button("测试按下");
+                            let _ = ui.button("删除此键");
+                            let _ = ui.button("打开插件面板");
+                        });
+                        content_bottom = ui.min_rect().bottom();
+                    });
+                    panel_rect = resp.response.rect;
                 });
-                panel_rect = resp.response.rect;
             });
         }
 

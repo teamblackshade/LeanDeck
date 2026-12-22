@@ -18,8 +18,8 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
   - LeanDeck asks for confirmation before it removes a page. It always keeps at least one page.
   - The star toggle marks the selected page as a favorite for the current session. The page switcher sits below the key grid.
 - **Right panel**: The right panel keeps the action library and plugin management. It has two tabs, Keys and Plugins. The Keys tab shows the action library. The Plugins tab shows plugin management. Drag an action from the Keys tab to a key. You can also select a key and click an action. LeanDeck asks for confirmation before it replaces another action.
-- **Action editor**: Select a key, an encoder, or an info bar action. The action editor opens in a dock at the bottom of the page. The dock spans the full width of the window and sits below the key grid and the right panel. LeanDeck hides the dock unless you select an action. You can drag the top edge of the dock to change its height. The default height is 300 px. Multi Action containers open at 360 px. At the default 960 x 640 window size, the dock can grow to 440 px. On tall windows, it can grow to 640 px. LeanDeck keeps at least 200 px for the area above the dock when possible. At the minimum window height of 520 px, the maximum height is 320 px. The dock has pinned footer buttons. It keeps them visible while its content scrolls. In a standard action editor, the Apply, Discard, Test, Delete, and Open plugin panel buttons stay visible. In a Multi Action container, only the child list scrolls. The Add controls and footer buttons stay visible. The outer dock scrolls only as a fallback for very short heights. The central grid area scrolls when the key grid needs more space. When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it. Open Application has fields for the app path, arguments, foreground behavior, and long-press behavior. Open Application follows the Start Menu shortcut when an app changes its executable name.
-- **Key appearance**: Select a key. In the bottom dock, set the title, title color, title alignment, font size, background color, and icon scale. You can select a custom icon file or clear the override. Two-state actions have a state selector. LeanDeck saves these values to the profile and redraws the key.
+- **Action editor**: Select a key, an encoder, or an info bar action. The action editor opens in a panel at the bottom of the device area. The panel sits below the key grid. The right panel is separate and keeps its full height. LeanDeck hides the panel unless you select an action. Drag the top edge of the panel to change its height. The default height is 300 px. Multi Action containers open at 360 px. The panel height comes from the device area height. LeanDeck keeps 160 px for the key grid above the panel. The panel has pinned footer buttons. It keeps them visible while its content scrolls. In a standard action editor, the Apply, Discard, Test, Delete, and Open plugin panel buttons stay visible. In a Multi Action container, only the child list scrolls. The Add controls and footer buttons stay visible. The key grid area scrolls when the panel needs more space. When the plugin provides `settings-schema.json`, LeanDeck shows a form built from that schema. You can also edit the settings as raw JSON (JavaScript Object Notation). LeanDeck shows an error for invalid JSON and does not apply it. Open Application has fields for the app path, arguments, foreground behavior, and long-press behavior. Open Application follows the Start Menu shortcut when an app changes its executable name.
+- **Key appearance**: Select a key. In the key settings panel, set the title, title color, title alignment, font size, background color, and icon scale. You can select a custom icon file or clear the override. Two-state actions have a state selector. LeanDeck saves these values to the profile and redraws the key.
 - **Quick-launch keys**: An Open Application key shows its title at the bottom of the key. If the app is already open, a short press has no effect. LeanDeck does not bring the window to the front. A long press quits the app.
 - **Pages and folders**: Go to Page and Page Indicator work with the page group. Exit returns to the parent folder on a short press. A long press returns to the root page. A folder can auto-exit after 0 to 60 seconds of no key presses. Renaming a page keeps it in the page group. LeanDeck places a page copy right after the original. A profile holds at most 10 pages.
 - **Profile archive**: Export one profile to a `.streamDeckProfile` file and import it on another device or machine. Images stay in the archive.
@@ -47,7 +47,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.10-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.11-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Exit LeanDeck from the tray if it is open.
 3. Run the installer. It installs for the current user and does not need administrator rights.
 4. Start LeanDeck from the Start menu or the desktop shortcut.
@@ -70,10 +70,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.10 LeanDeck.nsi
+makensis /DVERSION=1.0.11 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.10-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.11-x64-setup.exe`.
 
 The workspace has two crates:
 

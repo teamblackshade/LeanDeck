@@ -1,6 +1,6 @@
 [package]
 name = "leandeck-core"
-version = "1.0.10"
+version = "1.0.11"
 description = "LeanDeck core: Stream Deck device control, plugin hosting, profiles"
 authors = ["Team Blackshade"]
 license = "GPL-3.0-or-later"
