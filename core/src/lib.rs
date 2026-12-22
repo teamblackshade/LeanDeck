@@ -35,6 +35,7 @@ pub mod encoder_layouts;
 pub mod events;
 pub mod folder_nav;
 pub mod glyphs;
+pub mod hotkey;
 pub mod image_source;
 pub mod key_render;
 pub mod migrate;

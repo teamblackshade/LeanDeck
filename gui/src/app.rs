@@ -2198,6 +2198,13 @@ impl LeanDeckApp {
         self.sync_property_inspector(None);
     }
 
+    /// 停掉编辑器里可能正在运行的热键录制，避免低级键盘钩子残留。
+    fn cancel_hotkey_recording(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.cancel_hotkey_recording();
+        }
+    }
+
     fn open_editor_context(&mut self, context: &leandeck_core::shared::ActionContext) {
         // 换编辑器（包括编辑子动作后返回组合、编辑后重开父动作）都丢掉子动作多选，
         // 避免旧下标落到别的子动作上。
@@ -2660,7 +2667,13 @@ impl LeanDeckApp {
 
     /// 键格键盘操作：Delete 删除、Ctrl+C/V 复制粘贴、F2 编辑、方向键移动选择。
     fn handle_key_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Deck || ctx.wants_keyboard_input() {
+        if self.tab != Tab::Deck
+            || ctx.wants_keyboard_input()
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.is_recording_hotkey())
+        {
             return;
         }
         if self.confirm_delete.is_some() || self.pending_replace.is_some() {
@@ -4340,6 +4353,18 @@ impl eframe::App for LeanDeckApp {
         let focused = ctx.input(|i| i.focused);
         self.visible.store(focused, Ordering::Relaxed);
 
+        // 热键录制只在键面页、无对话框、窗口聚焦时允许。只要有一个条件不满足，
+        // 立即卸掉低级键盘钩子——否则它会继续拦截用户在其他窗口的键盘输入。
+        let hotkey_recording_allowed = focused
+            && self.tab == Tab::Deck
+            && self.confirm_delete.is_none()
+            && self.pending_replace.is_none()
+            && !self.confirm_restore
+            && !self.smart_profiles_open;
+        if !hotkey_recording_allowed {
+            self.cancel_hotkey_recording();
+        }
+
         self.drain_events();
 
         // 首次运行拿到窗口句柄，装托盘图标。
@@ -4565,6 +4590,8 @@ impl eframe::App for LeanDeckApp {
         // `quitting` 时必须放行：退出走的也是这条 `close_requested` 通路，
         // 拦下来就把自己锁死了。
         if self.tray_ok && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            // 收进托盘前先停掉热键录制，隐藏窗口后不会再画编辑面板。
+            self.cancel_hotkey_recording();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             // 藏起来之后不会再画键面：把纹理和渲染缓存一并放掉，再让下一帧
@@ -4582,6 +4609,8 @@ impl eframe::App for LeanDeckApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 退出时不能留下低级键盘钩子。
+        self.cancel_hotkey_recording();
         // 退出前把插件推来的标题/图片落盘。
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let _ = rt.block_on(leandeck_core::store::profiles::flush_stale_profiles());

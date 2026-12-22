@@ -10,6 +10,7 @@
 mod app;
 mod autostart;
 mod editor;
+mod hotkey;
 mod icon;
 mod schema_form;
 mod sink;

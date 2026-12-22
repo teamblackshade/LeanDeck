@@ -183,8 +183,13 @@ fn hotkey(settings: &serde_json::Value) -> anyhow::Result<()> {
 
 /// Windows 虚拟键码 → enigo 的 Key。
 ///
-/// enigo 0.5 在 Windows 上把 `Key` 定义成平台专属枚举（`Key::A`、`Key::Num0`
-/// 等），所以这里是逐项映射。未识别的返回 `None`（静默跳过，不影响其他键）。
+/// enigo 0.5 的 `Key` 是逐项枚举（`Key::A`、`Key::Num0` 等），这里按虚拟键码
+/// 一一映射。OEM 标点、Pause、PrintScr、Numlock 在 enigo 里是平台专属变体，
+/// 用 `#[cfg]` 标注，保证非 Windows 目标也能编译；未识别的返回 `None`
+/// （静默跳过，不影响其他键）。
+///
+/// 覆盖范围必须与 [`crate::hotkey::key_label`] 一致：`hotkey` 报告受支持的
+/// 每个 vk，这里都要能映射到 enigo 键（测试会全量核对）。
 fn vk_to_key(vk: u16) -> Option<enigo::Key> {
 	use enigo::Key;
 
@@ -217,6 +222,13 @@ fn vk_to_key(vk: u16) -> Option<enigo::Key> {
 			0x78 => Key::F9, 0x79 => Key::F10, 0x7A => Key::F11, _ => Key::F12,
 		});
 	}
+	// F13-F20（F21-F24 不在 LeanDeck 支持范围，只有老式键盘/宏键盘才有）
+	if (0x7C..=0x83).contains(&vk) {
+		return Some(match vk {
+			0x7C => Key::F13, 0x7D => Key::F14, 0x7E => Key::F15, 0x7F => Key::F16,
+			0x80 => Key::F17, 0x81 => Key::F18, 0x82 => Key::F19, _ => Key::F20,
+		});
+	}
 
 	Some(match vk {
 		0x08 => Key::Backspace,
@@ -234,21 +246,57 @@ fn vk_to_key(vk: u16) -> Option<enigo::Key> {
 		0x28 => Key::DownArrow,
 		0x2D => Key::Insert,
 		0x2E => Key::Delete,
-		// 标点（迁移配置里常见，enigo 用 OEM 命名）
+		// 锁定键与小键盘（enigo 的通用变体，Windows / Linux / macOS 都有）
+		0x14 => Key::CapsLock,
+		0x60 => Key::Numpad0,
+		0x61 => Key::Numpad1,
+		0x62 => Key::Numpad2,
+		0x63 => Key::Numpad3,
+		0x64 => Key::Numpad4,
+		0x65 => Key::Numpad5,
+		0x66 => Key::Numpad6,
+		0x67 => Key::Numpad7,
+		0x68 => Key::Numpad8,
+		0x69 => Key::Numpad9,
+		0x6A => Key::Multiply,
+		0x6B => Key::Add,
+		0x6D => Key::Subtract,
+		0x6E => Key::Decimal,
+		0x6F => Key::Divide,
+		// 标点（迁移配置里常见，enigo 用 OEM 命名；这些变体只在 Windows 上存在）
+		#[cfg(windows)]
 		0xBA => Key::OEM1,
+		#[cfg(windows)]
 		0xBB => Key::OEMPlus,
+		#[cfg(windows)]
 		0xBC => Key::OEMComma,
+		#[cfg(windows)]
 		0xBD => Key::OEMMinus,
+		#[cfg(windows)]
 		0xBE => Key::OEMPeriod,
+		#[cfg(windows)]
 		0xBF => Key::OEM2,
+		#[cfg(windows)]
 		0xC0 => Key::OEM3,
+		#[cfg(windows)]
 		0xDB => Key::OEM4,
+		#[cfg(windows)]
 		0xDC => Key::OEM5,
+		#[cfg(windows)]
 		0xDD => Key::OEM6,
+		#[cfg(windows)]
 		0xDE => Key::OEM7,
+		// 系统键：enigo 里 Pause / PrintScr / Numlock 在 Windows 与 Linux 存在，macOS 没有
+		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+		0x13 => Key::Pause,
+		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+		0x2C => Key::PrintScr,
+		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+		0x90 => Key::Numlock,
 		// 多媒体
 		0xB0 => Key::MediaNextTrack,
 		0xB1 => Key::MediaPrevTrack,
+		#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 		0xB2 => Key::MediaStop,
 		0xB3 => Key::MediaPlayPause,
 		0xAD => Key::VolumeMute,
@@ -659,6 +707,45 @@ fn resolve_switch_profile(settings: &serde_json::Value, current_device: &str) ->
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	/// `hotkey::key_label` 是 GUI 录制面板与执行层共用的支持清单：它报告的每个 vk，
+	/// `vk_to_key` 都必须能映射到 enigo 键，否则录制能成功、执行时却被静默跳过。
+	#[test]
+	fn vk_to_key_covers_every_key_reported_by_hotkey_key_label() {
+		let mut mapped = 0usize;
+		for vk in 0..=u16::MAX {
+			if crate::hotkey::key_label(vk).is_none() {
+				continue;
+			}
+			#[cfg(windows)]
+			{
+				assert!(
+					vk_to_key(vk).is_some(),
+					"hotkey::key_label 报告支持 vk {vk:#04X}，但 vk_to_key 没有映射"
+				);
+				mapped += 1;
+			}
+			#[cfg(not(windows))]
+			{
+				// 非 Windows 上只有 enigo 的跨平台变体可用；OEM 标点与
+				// Pause / PrintScr / Numlock / MediaStop 是平台专属变体。
+				if vk_to_key(vk).is_some() {
+					mapped += 1;
+				}
+			}
+		}
+		#[cfg(windows)]
+		assert_eq!(mapped, 108, "支持的主键数量变化时同步检查 hotkey::key_label");
+		#[cfg(not(windows))]
+		assert!(mapped >= 90, "跨平台键至少应全部映射，实际 {mapped}");
+	}
+
+	#[test]
+	fn vk_to_key_rejects_placeholder_and_unmapped_codes() {
+		for vk in [0u16, 1, 0x0A, 146, 0x84, 0x87, 200, 0xE2, u16::MAX] {
+			assert!(vk_to_key(vk).is_none(), "vk {vk:#04X} 不应映射到 enigo 键");
+		}
+	}
 
 	#[test]
 	fn switch_profile_resolves_current_device_and_page_index() {

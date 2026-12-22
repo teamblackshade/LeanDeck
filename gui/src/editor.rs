@@ -19,6 +19,22 @@ use std::path::PathBuf;
 use leandeck_core::shared::ActionInstance;
 use serde_json::Value;
 
+use crate::hotkey::{
+    HotkeyCaptureEvent, HotkeyForm, HotkeyRecorder, HotkeyUiAction, apply_hotkey_ui_action,
+    hotkey_form_ui, modifiers_label,
+};
+
+const HOTKEY_ACTION_UUID: &str = "com.elgato.streamdeck.system.hotkey";
+
+/// 一次进行中的快捷键录制。
+struct HotkeyRecordSession {
+    /// 目标槽位（`HotkeyForm::slots` 下标）。
+    slot: usize,
+    recorder: HotkeyRecorder,
+    /// 已经按下过的修饰键，用于录制中实时提示。
+    preview: leandeck_core::hotkey::HotkeyModifiers,
+}
+
 /// 用户在面板上做了什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorOutcome {
@@ -51,6 +67,10 @@ pub struct ActionEditor {
     json_text: String,
     /// JSON 文本框的解析错误；`Some` 时禁止应用。
     json_error: Option<String>,
+    /// 正在进行的 Hotkey 快捷键录制会话（低级键盘钩子）。
+    hotkey_session: Option<HotkeyRecordSession>,
+    /// 录制失败、组合键重复或按键不支持时显示的错误。
+    hotkey_error: Option<String>,
 }
 
 /// 把 JSON 文本框的内容解析回 `Value`。
@@ -219,6 +239,8 @@ impl ActionEditor {
             original_states,
             json_text,
             json_error: None,
+            hotkey_session: None,
+            hotkey_error: None,
         }
     }
 
@@ -242,6 +264,204 @@ impl ActionEditor {
                 self.json_error = Some(e);
             }
         }
+    }
+
+    /// 是否正在录制 Hotkey（app 用它跳过 Delete / Ctrl+C 等键格快捷键）。
+    pub fn is_recording_hotkey(&self) -> bool {
+        self.hotkey_session.is_some()
+    }
+
+    /// 取消正在进行的 Hotkey 录制并清掉录制错误。切换页面、打开对话框、
+    /// 窗口失焦、应用/放弃、关闭编辑器时都调用它，确保低级键盘钩子不会残留。
+    pub fn cancel_hotkey_recording(&mut self) {
+        self.hotkey_session = None;
+        self.hotkey_error = None;
+    }
+
+    fn begin_hotkey_recording(&mut self, slot: usize) {
+        self.hotkey_session = None;
+        self.hotkey_error = None;
+        match HotkeyRecorder::start() {
+            Ok(recorder) => {
+                self.hotkey_session = Some(HotkeyRecordSession {
+                    slot,
+                    recorder,
+                    preview: leandeck_core::hotkey::HotkeyModifiers::NONE,
+                });
+            }
+            Err(error) => {
+                self.hotkey_error = Some(error);
+            }
+        }
+    }
+
+    /// Hotkey 动作的图形化编辑区：快捷键槽位、录制按钮、常用预设，以及
+    /// 默认折叠的高级原始 JSON。返回本轮是否改动了 `settings`。
+    fn hotkey_form_section(&mut self, ui: &mut egui::Ui, body_height: f32) -> bool {
+        let mut settings = self.instance.settings.clone();
+        if !settings.is_object() {
+            settings = Value::Object(Default::default());
+        }
+        let mut changed = false;
+
+        if self.hotkey_session.is_some() && !ui.ctx().input(|input| input.focused) {
+            self.hotkey_session = None;
+            self.hotkey_error = Some("已停止录制：窗口失去了焦点。".to_owned());
+        }
+
+        let events = self
+            .hotkey_session
+            .as_mut()
+            .map(|session| session.recorder.poll())
+            .unwrap_or_default();
+        let mut restart_for_duplicate: Option<usize> = None;
+        for event in events {
+            match event {
+                HotkeyCaptureEvent::Preview(modifiers) => {
+                    if let Some(session) = self.hotkey_session.as_mut() {
+                        session.preview = modifiers;
+                    }
+                }
+                HotkeyCaptureEvent::Captured(chord) => {
+                    let Some(slot) = self.hotkey_session.as_ref().map(|session| session.slot)
+                    else {
+                        continue;
+                    };
+                    let mut form = HotkeyForm::from_settings(&settings);
+                    match form.set_chord(slot, chord) {
+                        Ok(()) => {
+                            form.write_settings(&mut settings);
+                            changed = true;
+                            self.hotkey_session = None;
+                            self.hotkey_error = None;
+                        }
+                        Err(error) => {
+                            self.hotkey_session = None;
+                            restart_for_duplicate = Some(slot);
+                            self.hotkey_error = Some(error);
+                        }
+                    }
+                }
+                HotkeyCaptureEvent::Unsupported(vk) => {
+                    if let Some(session) = self.hotkey_session.as_ref() {
+                        let suffix = if session.preview.any() {
+                            format!(
+                                "已记录修饰键：{}；请再按一个主键，或取消录制。",
+                                modifiers_label(session.preview)
+                            )
+                        } else {
+                            "请再按一个主键，或取消录制。".to_owned()
+                        };
+                        self.hotkey_error = Some(format!(
+                            "暂不支持作为热键的按键（VK 0x{vk:02X}）。{suffix}"
+                        ));
+                    }
+                }
+                HotkeyCaptureEvent::Cancelled => {
+                    self.hotkey_session = None;
+                    self.hotkey_error = None;
+                }
+            }
+        }
+
+        if let Some(slot) = restart_for_duplicate {
+            let duplicate_error = self.hotkey_error.take();
+            self.begin_hotkey_recording(slot);
+            if self.hotkey_session.is_some() {
+                // 录制继续，让用户直接换一个组合键；错误提示保留。
+                self.hotkey_error = duplicate_error;
+            } else if self.hotkey_error.is_none() {
+                self.hotkey_error = duplicate_error;
+            }
+        }
+
+        let form = HotkeyForm::from_settings(&settings);
+        let recording_slot = self.hotkey_session.as_ref().map(|session| session.slot);
+        let preview = self
+            .hotkey_session
+            .as_ref()
+            .map(|session| session.preview)
+            .unwrap_or_else(|| leandeck_core::hotkey::HotkeyModifiers::NONE);
+        let error = self.hotkey_error.clone();
+        let mut ui_action = HotkeyUiAction::default();
+
+        egui::ScrollArea::vertical()
+            .id_salt("editor_hotkey")
+            .auto_shrink([false, false])
+            .max_height(body_height)
+            .show(ui, |ui| {
+                self.appearance_ui(ui);
+                ui.add_space(4.0);
+                ui_action = hotkey_form_ui(ui, &form, recording_slot, preview, error.as_deref());
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("原始 JSON")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "高级字段可在这里直接修改；合法 JSON 会与上面的快捷键表单同步。",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut self.json_text)
+                                .desired_rows(10)
+                                .desired_width(f32::INFINITY)
+                                .code_editor(),
+                        );
+                        if resp.changed() {
+                            self.sync_settings_from_json_text();
+                        }
+                        if let Some(err) = &self.json_error {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(230, 120, 110)),
+                            );
+                        }
+                    });
+            });
+
+        if ui_action.cancel_recording {
+            self.hotkey_session = None;
+            self.hotkey_error = None;
+        }
+        if let Some(slot) = ui_action.start_slot
+            && self.hotkey_session.is_none()
+        {
+            self.begin_hotkey_recording(slot);
+        }
+
+        let mut form = HotkeyForm::from_settings(&settings);
+        match apply_hotkey_ui_action(&mut form, &ui_action) {
+            Ok(true) => {
+                form.write_settings(&mut settings);
+                changed = true;
+                self.hotkey_error = None;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.hotkey_error = Some(error);
+            }
+        }
+
+        if changed {
+            self.instance.settings = settings;
+            self.dirty = true;
+            if self.json_error.is_none() {
+                self.json_text =
+                    serde_json::to_string_pretty(&self.instance.settings).unwrap_or_default();
+            }
+        }
+        if self.hotkey_session.is_some() {
+            // 低级键盘钩子拦截了按键，egui 不会因这些按键自行重绘；录制期间
+            // 以 50ms 的节奏主动轮询 channel，录制完成/取消后停止请求。
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        changed
     }
 
     /// 官方属性面板常用的外观项：状态选择、标题、图标覆盖、颜色、对齐、字号、缩放、背景色。
@@ -490,7 +710,7 @@ impl ActionEditor {
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(
-                                        "schema 覆盖不到的字段在这里改，比如 hotkey 的 NativeCode。",
+                                        "高级字段可在这里直接修改；合法 JSON 会与上面的表单同步。",
                                     )
                                     .small()
                                     .weak(),
@@ -513,6 +733,10 @@ impl ActionEditor {
                                 }
                             });
                     });
+            }
+            None if self.instance.action.uuid == HOTKEY_ACTION_UUID => {
+                // 录制表单自己维护 settings / dirty / 原始 JSON 同步。
+                let _ = self.hotkey_form_section(ui, body_height);
             }
             None if self.instance.action.uuid == "com.elgato.streamdeck.system.openapp" => {
                 let mut settings = self.instance.settings.clone();
@@ -609,6 +833,7 @@ impl ActionEditor {
                 )
                 .clicked()
             {
+                self.cancel_hotkey_recording();
                 self.dirty = false;
                 outcome = EditorOutcome::Apply;
             }
@@ -616,6 +841,7 @@ impl ActionEditor {
                 .add_enabled(self.dirty, egui::Button::new("放弃"))
                 .clicked()
             {
+                self.cancel_hotkey_recording();
                 self.instance.settings = self.original.clone();
                 self.instance.states = self.original_states.clone();
                 // 文本框也要一起回滚：只还原 settings 会让面板显示一份用户已经
@@ -652,6 +878,12 @@ fn load_schema(
     instance: &ActionInstance,
     plugin_dir: Option<&PathBuf>,
 ) -> (Option<Value>, Option<PathBuf>) {
+    // Hotkey 的录制控件是自定义表单，不走 schema_form；即使插件目录里
+    // 意外存在同名 schema，也优先用能直接按键录制的图形界面。
+    if instance.action.uuid == HOTKEY_ACTION_UUID {
+        return (None, None);
+    }
+
     // 内置动作在插件目录里没有 schema；用 core 提供的官方表单子集。
     if let Some(schema) =
         leandeck_core::builtin_schema::settings_schema(&instance.action.uuid)
@@ -748,7 +980,7 @@ mod tests {
     /// 出问题的正是这一支。
     fn editor_without_schema() -> ActionEditor {
         let inst: ActionInstance = serde_json::from_value(serde_json::json!({
-            "action": { "Name": "Hotkey", "UUID": "com.elgato.streamdeck.system.hotkey", "States": [] },
+            "action": { "Name": "Raw plugin", "UUID": "com.test.raw-settings", "States": [] },
             "context": "d.p.Keypad.7.0",
             "states": [],
             "current_state": 0,
@@ -758,6 +990,24 @@ mod tests {
         let mut ed = ActionEditor::new(inst, None);
         ed.schema = None;
         ed
+    }
+
+    fn editor_hotkey() -> ActionEditor {
+        let inst: ActionInstance = serde_json::from_value(serde_json::json!({
+            "action": { "Name": "Hotkey", "UUID": HOTKEY_ACTION_UUID, "States": [] },
+            "context": "d.p.Keypad.7.0",
+            "states": [],
+            "current_state": 0,
+            "settings": {
+                "Coalesce": true,
+                "Hotkeys": [
+                    { "KeyCmd": true, "KeyCtrl": false, "KeyModifiers": 9, "KeyOption": false, "KeyShift": true, "NativeCode": 83, "QTKeyCode": 83, "VKeyCode": -1 },
+                    { "NativeCode": 146 }, {}, {}
+                ]
+            }
+        }))
+        .unwrap();
+        ActionEditor::new(inst, None)
     }
 
     fn editor_open_app() -> ActionEditor {
@@ -786,6 +1036,7 @@ mod tests {
             ("有 schema", editor_with_schema()),
             ("无 schema", editor_without_schema()),
             ("Open Application", editor_open_app()),
+            ("Hotkey 录制表单", editor_hotkey()),
         ] {
             let (avail, content) = run_editor(&mut ed);
             assert!(
@@ -808,6 +1059,86 @@ mod tests {
         let editor = ActionEditor::new(inst, None);
         let schema = editor.schema.expect("Go to Page 应该有内置表单");
         assert_eq!(schema["properties"]["PageIndex"]["type"], "integer");
+    }
+
+    #[test]
+    fn hotkey_action_uses_recorder_form_not_raw_json_even_with_plugin_schema() {
+        let inst: ActionInstance = serde_json::from_value(serde_json::json!({
+            "action": { "Name": "Hotkey", "UUID": HOTKEY_ACTION_UUID, "States": [] },
+            "context": "d.p.Keypad.0.0",
+            "states": [],
+            "current_state": 0,
+            "settings": {}
+        }))
+        .unwrap();
+        let ed = ActionEditor::new(inst.clone(), None);
+        assert!(ed.schema.is_none(), "Hotkey 必须走自定义录制表单");
+        assert!(ed.schema_path.is_none());
+
+        // 即使插件目录意外有 schema，也不能绕过录制器退化成 JSON。
+        let dir = std::env::temp_dir().join(format!(
+            "leandeck-hotkey-schema-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings-schema.json"),
+            r#"{"type":"object","properties":{"Hotkeys":{"type":"string"}}}"#,
+        )
+        .unwrap();
+        let ed = ActionEditor::new(inst, Some(&dir));
+        assert!(ed.schema.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkey_editor_writes_official_slots_and_preserves_unrelated_fields() {
+        let mut ed = editor_hotkey();
+        assert!(!ed.is_recording_hotkey());
+        let mut form = HotkeyForm::from_settings(&ed.instance.settings);
+        assert_eq!(
+            form.slots[0],
+            Some(leandeck_core::hotkey::HotkeyChord {
+                vk: 0x53,
+                modifiers: leandeck_core::hotkey::HotkeyModifiers {
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                    cmd: true,
+                },
+            })
+        );
+        form.slots[1] = Some(leandeck_core::hotkey::HotkeyChord {
+            vk: 0x73,
+            modifiers: leandeck_core::hotkey::HotkeyModifiers {
+                ctrl: false,
+                shift: false,
+                alt: true,
+                cmd: false,
+            },
+        });
+        let mut settings = ed.instance.settings.clone();
+        settings["Unrelated"] = serde_json::json!("keep");
+        form.write_settings(&mut settings);
+        ed.instance.settings = settings.clone();
+
+        assert_eq!(settings["Unrelated"], "keep");
+        assert_eq!(settings["Hotkeys"][0]["NativeCode"], 83);
+        assert_eq!(settings["Hotkeys"][0]["KeyModifiers"], 9);
+        assert_eq!(settings["Hotkeys"][1]["NativeCode"], 0x73);
+        assert_eq!(settings["Hotkeys"][1]["KeyOption"], true);
+        assert_eq!(settings["Hotkeys"][1]["KeyModifiers"], 4);
+        assert_eq!(settings["Hotkeys"][2]["NativeCode"], 146);
+        assert_eq!(settings["Hotkeys"][3]["NativeCode"], 146);
+    }
+
+    #[test]
+    fn cancelling_hotkey_recording_resets_session_and_error() {
+        let mut ed = editor_hotkey();
+        ed.hotkey_error = Some("测试错误".to_owned());
+        ed.cancel_hotkey_recording();
+        assert!(!ed.is_recording_hotkey());
+        assert!(ed.hotkey_error.is_none());
     }
 
     #[test]
