@@ -510,8 +510,9 @@ fn shortcut_target(_path: &str) -> Option<String> {
 
 /// 处理一次「打开应用」按键。
 ///
-/// - 短按：应用没启动就启动；**已经在运行就什么都不做**
-///   （用户要求：重复按不能把应用抢到前台）
+/// - 短按：应用没启动就启动；已经在运行时，如果 `bring_to_front` 为真
+///   （官方默认值，也是缺省值）就把主窗口切到前台并给焦点；显式设为
+///   `false` 时保持后台、不重复启动。
 /// - 长按：强制退出该应用（settings 里的 `long_press: "quit"`）
 pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool) -> anyhow::Result<()> {
 	let settings = &instance.settings;
@@ -537,24 +538,45 @@ pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool
 		return Ok(());
 	}
 
-	// 短按：已经在运行就保持原样，不切前台也不重复启动。
-	//
-	// Elgato 的默认行为是「切到前台」，但用户明确要求按键只负责启动：
-	// 应用已经开着时再按一下应该没有任何反应，否则正在用的窗口会被抢走。
-	if !short_press_should_launch(crate::app_running::is_running(path)) {
-		log::debug!("短按启动：{path} 已经在运行，保持现状");
-		return Ok(());
+	let bring_to_front = settings
+		.get("bring_to_front")
+		.and_then(|v| v.as_bool())
+		.unwrap_or(true);
+	let already_running = crate::app_running::is_running(path);
+	match short_press_action(already_running, bring_to_front) {
+		ShortPressAction::Launch => open_app(settings),
+		ShortPressAction::Activate => {
+			if !crate::app_window::activate(path) {
+				log::warn!("短按：{path} 已在运行，但无法把窗口切到前台");
+			}
+			Ok(())
+		}
+		ShortPressAction::Ignore => {
+			log::debug!("短按启动：{path} 已经在运行，且 bring_to_front=false，保持现状");
+			Ok(())
+		}
 	}
-
-	open_app(settings)
 }
 
-/// 短按是否应该真的启动应用。
-///
-/// 纯函数，便于测试：只有「没在运行」才启动。已经在运行时按用户要求
-/// 什么都不做（不 `activate`、不重复 `spawn`）。
-fn short_press_should_launch(already_running: bool) -> bool {
-	!already_running
+/// 短按「打开应用」时该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortPressAction {
+	/// 应用没在运行：启动它。
+	Launch,
+	/// 应用已在运行且允许切前台：聚焦并恢复它的主窗口。
+	Activate,
+	/// 应用已在运行但用户关闭了切前台：什么都不做。
+	Ignore,
+}
+
+fn short_press_action(already_running: bool, bring_to_front: bool) -> ShortPressAction {
+	if !already_running {
+		ShortPressAction::Launch
+	} else if bring_to_front {
+		ShortPressAction::Activate
+	} else {
+		ShortPressAction::Ignore
+	}
 }
 
 fn open_app(settings: &serde_json::Value) -> anyhow::Result<()> {
@@ -887,19 +909,26 @@ mod tests {
 	}
 
 	#[test]
-	fn short_press_only_launches_when_app_is_not_running() {
-		assert!(short_press_should_launch(false), "没在运行才启动");
-		assert!(
-			!short_press_should_launch(true),
-			"已经在运行时必须什么都不做：不切前台、不重复启动"
+	fn short_press_action_follows_running_state_and_bring_to_front() {
+		assert_eq!(short_press_action(false, true), ShortPressAction::Launch);
+		assert_eq!(short_press_action(false, false), ShortPressAction::Launch);
+		assert_eq!(
+			short_press_action(true, true),
+			ShortPressAction::Activate,
+			"官方默认：已在运行时短按把主窗口切到前台并给焦点"
+		);
+		assert_eq!(
+			short_press_action(true, false),
+			ShortPressAction::Ignore,
+			"bring_to_front=false 时保持后台、不重复启动"
 		);
 	}
 
 	#[cfg(windows)]
 	#[test]
 	fn short_press_on_running_app_does_not_spawn_another_process() {
-		// 用测试进程自己的 exe 当目标：它必然在运行。短按必须直接返回，
-		// 不能再 spawn 一个副本。
+		// 用测试进程自己的 exe 当目标：它必然在运行。这里关闭 bring_to_front，
+		// 验证「不切前台」选项确实不会重复 spawn 一个副本，也不会去抢焦点。
 		let exe = std::env::current_exe().expect("current exe");
 		let name = exe.file_name().unwrap().to_string_lossy().into_owned();
 		let instance = crate::shared::ActionInstance {
@@ -926,7 +955,7 @@ mod tests {
 			},
 			states: vec![crate::shared::ActionState::default()],
 			current_state: 0,
-			settings: serde_json::json!({ "exec": exe.to_string_lossy(), "bring_to_front": true }),
+			settings: serde_json::json!({ "exec": exe.to_string_lossy(), "bring_to_front": false }),
 			children: None,
 			override_state: None,
 			multi_action_delays: None,
@@ -940,7 +969,7 @@ mod tests {
 		let after = count_processes(&name);
 		assert_eq!(
 			before, after,
-			"应用已在运行时短按不能再启动副本（before={before} after={after}）"
+			"bring_to_front=false 且应用已在运行时，短按不能再启动副本（before={before} after={after}）"
 		);
 	}
 

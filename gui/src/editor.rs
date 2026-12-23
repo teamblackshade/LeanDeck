@@ -121,12 +121,12 @@ fn open_app_form_from_settings(settings: &Value) -> OpenAppForm {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        // 已运行的应用保持后台，缺省不再切到前台。旧 profile 里显式写下的
-        // `bring_to_front` 仍可读入，不破坏兼容；真正生效的控制在保存和按键处理里。
+        // 官方 Open Application 默认把已运行应用的主窗口切到前台。
+        // 想让它保持后台时，可以在表单里取消勾选（保存为 false）。
         bring_to_front: settings
             .get("bring_to_front")
             .and_then(Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
         quit_on_long_press: settings
             .get("long_press")
             .and_then(Value::as_str)
@@ -165,10 +165,12 @@ fn write_open_app_form(settings: &mut Value, form: &OpenAppForm) {
     if !derived.is_empty() {
         object.insert("app_name".to_owned(), Value::String(derived));
     }
-    // 保存时一律写 false：旧 profile 里遗留的 `bring_to_front: true` 允许读入，
-    // 但新语义是已运行的应用留在后台，不能把旧的切前台行为再写回去。
-    // `form.bring_to_front` 只用于读旧 profile，不参与写回。
-    object.insert("bring_to_front".to_owned(), Value::Bool(false));
+    // 保留用户在表单里的选择：旧 profile 的 `bring_to_front: true` 与新语义一致，
+    // 显式设为 false 的键则继续留在后台。
+    object.insert(
+        "bring_to_front".to_owned(),
+        Value::Bool(form.bring_to_front),
+    );
     object.insert(
         "long_press".to_owned(),
         Value::String(if form.quit_on_long_press { "quit" } else { "" }.to_owned()),
@@ -212,12 +214,10 @@ fn open_app_form_ui(ui: &mut egui::Ui, form: &mut OpenAppForm) -> bool {
             ui.end_row();
         });
     ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new("应用已在运行时保持后台，不会切到前台。")
-            .small()
-            .weak(),
+    ui.checkbox(
+        &mut form.bring_to_front,
+        "应用已运行时切到前台并聚焦窗口",
     );
-    ui.add_space(2.0);
     ui.checkbox(&mut form.quit_on_long_press, "长按退出应用");
     before != *form
 }
@@ -1208,36 +1208,49 @@ mod tests {
         assert_eq!(settings["args"], "--new-window");
         assert_eq!(settings["app_name"], "OpenCode");
         assert_eq!(
-            settings["bring_to_front"], false,
-            "表单里残留的 true 不应被保存，保存时一律写 false"
+            settings["bring_to_front"], true,
+            "表单里勾选的切前台选项必须保存为 true（不能再强制写成 false）"
         );
         assert_eq!(settings["long_press"], "quit");
         assert_eq!(settings["source"], r"C:\Start Menu\App.lnk", "原快捷方式字段应保留");
     }
 
     #[test]
-    fn open_app_form_defaults_bring_to_front_to_false() {
+    fn open_app_form_defaults_bring_to_front_to_true() {
         let form = open_app_form_from_settings(&serde_json::json!({}));
-        assert!(!form.bring_to_front, "缺省应保持后台，不再默认切到前台");
+        assert!(form.bring_to_front, "缺省应与官方一致：已运行时切到前台并聚焦窗口");
     }
 
     #[test]
-    fn open_app_form_reads_legacy_true_but_saves_false() {
-        // 旧 profile 里显式写着 `bring_to_front: true`：读入时不能报错或丢失，
-        // 但保存回去必须改写成 false。
+    fn open_app_form_keeps_explicit_bring_to_front_false() {
         let mut settings = serde_json::json!({
             "exec": r"C:\Old\App.exe",
-            "bring_to_front": true
+            "bring_to_front": false
         });
         let mut form = open_app_form_from_settings(&settings);
-        assert!(form.bring_to_front, "旧 profile 的 true 仍应可读");
-        assert_eq!(form.path, r"C:\Old\App.exe");
+        assert!(!form.bring_to_front, "显式关闭的键应保持后台");
 
         form.args = "--flag".into();
         write_open_app_form(&mut settings, &form);
 
         assert_eq!(settings["bring_to_front"], false);
         assert_eq!(settings["args"], "--flag");
+        assert_eq!(settings["exec"], r"C:\Old\App.exe");
+    }
+
+    #[test]
+    fn open_app_form_keeps_legacy_bring_to_front_true() {
+        let mut settings = serde_json::json!({
+            "exec": r"C:\Old\App.exe",
+            "bring_to_front": true
+        });
+        let mut form = open_app_form_from_settings(&settings);
+        assert!(form.bring_to_front, "旧 profile 的 true 应读入并继续生效");
+
+        form.args = "--flag".into();
+        write_open_app_form(&mut settings, &form);
+
+        assert_eq!(settings["bring_to_front"], true);
         assert_eq!(settings["exec"], r"C:\Old\App.exe");
     }
 
