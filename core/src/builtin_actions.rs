@@ -558,6 +558,32 @@ pub fn open_app_press(instance: &crate::shared::ActionInstance, long_press: bool
 	}
 }
 
+/// 把一次 Open Application 短按/长按处理派发到后台线程。
+///
+/// 设备读取循环是单线程顺序 await 的：如果在这里同步调用
+/// [`open_app_press`]，`ShellExecuteExW` 启动应用、`ShowWindow` 等可能
+/// 耗时数百毫秒到数秒，期间 Stream Deck 后续按键全部不会响应。放到
+/// blocking 池后，按键松开事件立即返回，硬件在应用启动/切前台期间
+/// 仍能马上处理下一次按下。
+pub fn dispatch_open_app_press(instance: crate::shared::ActionInstance, long_press: bool) {
+	run_detached(move || {
+		if let Err(error) = open_app_press(&instance, long_press) {
+			log::warn!("打开应用失败: {error}");
+		}
+	});
+}
+
+fn run_detached(work: impl FnOnce() + Send + 'static) {
+	match tokio::runtime::Handle::try_current() {
+		Ok(handle) => {
+			handle.spawn_blocking(work);
+		}
+		Err(_) => {
+			std::thread::spawn(work);
+		}
+	}
+}
+
 /// 短按「打开应用」时该做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShortPressAction {
@@ -906,6 +932,50 @@ mod tests {
 		assert_eq!(delay_child_ms(&serde_json::json!({ "delay": 3000 })), 3000);
 		assert_eq!(delay_child_ms(&serde_json::json!({ "Delay": 1500 })), 1500);
 		assert_eq!(delay_child_ms(&serde_json::json!({})), 0);
+	}
+
+	#[test]
+	fn detached_dispatch_returns_before_slow_work_finishes() {
+		// 模拟真实设备读取循环：Tokio worker 里派发耗时任务时，调用必须立刻返回，
+		// 否则后续硬件按键都会排在它后面。
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("runtime");
+		rt.block_on(async {
+			let (tx, mut rx) = tokio::sync::oneshot::channel();
+			let started = std::time::Instant::now();
+			run_detached(move || {
+				std::thread::sleep(std::time::Duration::from_millis(150));
+				let _ = tx.send(());
+			});
+			assert!(
+				started.elapsed() < std::time::Duration::from_millis(60),
+				"派发耗时 {} ms，仍在阻塞调用线程",
+				started.elapsed().as_millis()
+			);
+			assert!(rx.try_recv().is_err(), "后台任务不应同步完成");
+			tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+				.await
+				.expect("后台任务应在 2 秒内完成")
+				.expect("后台任务结果通道未断开");
+		});
+	}
+
+	#[test]
+	fn detached_dispatch_uses_thread_without_a_runtime() {
+		let (tx, rx) = std::sync::mpsc::channel();
+		let started = std::time::Instant::now();
+		run_detached(move || {
+			std::thread::sleep(std::time::Duration::from_millis(120));
+			let _ = tx.send(());
+		});
+		assert!(
+			started.elapsed() < std::time::Duration::from_millis(60),
+			"无 Tokio runtime 时也必须立即返回"
+		);
+		rx.recv_timeout(std::time::Duration::from_secs(2))
+			.expect("后台线程应执行任务");
 	}
 
 	#[test]

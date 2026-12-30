@@ -73,6 +73,29 @@ pub async fn update_image(context: crate::shared::Context, image: Option<String>
 	Ok(())
 }
 
+/// 与 [`update_image`] 相同，但只在真机上先写入图片缓存，不立即 flush。
+/// 整页渲染时配合 [`flush_images`] 使用，避免每个键一次 HID 往返。
+pub async fn update_image_buffered(context: crate::shared::Context, image: Option<String>) -> Result<(), anyhow::Error> {
+	if DEVICE_NAMESPACES.read().await.get(&context.device[..2]).is_some() {
+		return update_image(context, image).await;
+	}
+	if context.device.starts_with("sd-") {
+		crate::device::update_image_buffered(&context, image.as_deref()).await?;
+	}
+	Ok(())
+}
+
+/// 把整页渲染缓存的图片一次性推给真机设备。
+pub async fn flush_images(device: &str) -> Result<(), anyhow::Error> {
+	if !device.starts_with("sd-") {
+		return Ok(());
+	}
+	if DEVICE_NAMESPACES.read().await.get(&device[..2]).is_some() {
+		return Ok(());
+	}
+	crate::device::flush_images(device).await
+}
+
 async fn to_encoder_jpeg_data_uri(context: &crate::shared::Context, image: &str) -> Result<String, anyhow::Error> {
 	let data = image.split_once(',').unwrap().1;
 	let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;

@@ -158,10 +158,9 @@ pub async fn key_up(device: &str, key: u8) -> Result<(), anyhow::Error> {
 		drop(locks);
 
 		let long = held >= crate::app_window::LONG_PRESS;
-		match crate::builtin_actions::open_app_press(&clone, long) {
-			Ok(()) => {}
-			Err(error) => log::warn!("打开应用失败: {error}"),
-		}
+		// 必须立即返回：应用启动/窗口聚焦可能阻塞几百毫秒到几秒，若在设备
+		// 读取循环里同步等待，期间硬件按任何键都不会有反应。
+		crate::builtin_actions::dispatch_open_app_press(clone, long);
 
 		return Ok(());
 	}

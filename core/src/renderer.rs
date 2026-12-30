@@ -42,10 +42,7 @@ fn is_plugin_owned(instance: &ActionInstance) -> bool {
     true
 }
 
-/// 渲染并推送一个键。
-///
-/// `image` 为 `None` 时清空该键。
-pub async fn push_key(context: &Context, image: Option<String>) {
+async fn push_key_inner(context: &Context, image: Option<String>, buffered: bool) {
     // 熄屏期间禁止任何推图：否则时钟 ticker、插件 setImage、切页渲染
     // 都会把刚清空的屏幕重新点亮，用户看到的就是「按熄屏没反应」。
     if crate::device_sleep::is_device_sleeping(&context.device) {
@@ -69,9 +66,26 @@ pub async fn push_key(context: &Context, image: Option<String>) {
         return;
     }
 
-    if let Err(error) = crate::events::outbound::devices::update_image(context.clone(), image).await {
+    let result = if buffered {
+        crate::events::outbound::devices::update_image_buffered(context.clone(), image).await
+    } else {
+        crate::events::outbound::devices::update_image(context.clone(), image).await
+    };
+    if let Err(error) = result {
         log::warn!("推送键面图失败 ({}:{}): {error}", context.device, context.position);
     }
+}
+
+/// 渲染并推送一个键。
+///
+/// `image` 为 `None` 时清空该键。
+pub async fn push_key(context: &Context, image: Option<String>) {
+    push_key_inner(context, image, false).await;
+}
+
+/// 渲染一个键但只写入设备图片缓存；整页渲染结束后统一 flush。
+async fn push_key_buffered(context: &Context, image: Option<String>) {
+    push_key_inner(context, image, true).await;
 }
 
 /// 这个键是否仍属于设备当前选中的 profile。
@@ -160,11 +174,11 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
                 // 内置动作（Elgato 编译进 exe 的那些）没有插件会给它发图，
                 // 只能靠这里主动渲染。
                 let image = crate::key_render::render_instance(instance);
-                push_key(&context, image).await;
+                push_key_buffered(&context, image).await;
             }
             None => {
                 // 空键：清成黑色
-                push_key(&context, None).await;
+                push_key_buffered(&context, None).await;
             }
         }
     }
@@ -179,7 +193,7 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
                 position: position as u8,
             };
             let image = crate::key_render::render_instance(instance);
-            push_key(&context, image).await;
+            push_key_buffered(&context, image).await;
         }
     }
 
@@ -193,7 +207,7 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
                 position: position as u8,
             };
             let image = crate::key_render::render_instance(instance);
-            push_key(&context, image).await;
+            push_key_buffered(&context, image).await;
         } else {
             let context = Context {
                 device: device_id.to_owned(),
@@ -201,7 +215,7 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
                 controller: "Infobar".to_owned(),
                 position: position as u8,
             };
-            push_key(&context, None).await;
+            push_key_buffered(&context, None).await;
         }
     }
 
@@ -217,10 +231,18 @@ pub async fn render_profile(device_id: &str) -> anyhow::Result<()> {
             Some(instance) => {
                 if !is_plugin_owned(instance) {
                     let image = crate::key_render::render_instance(instance);
-                    push_key(&context, image).await;
+                    push_key_buffered(&context, image).await;
                 }
             }
-            None => push_key(&context, None).await,
+            None => push_key_buffered(&context, None).await,
+        }
+    }
+
+    // 整页图片先全部写入设备缓存，再一次性 flush：启动和切页从每键一次
+    // HID 往返降到整页一次，硬件能更快响应。
+    if !crate::device_sleep::is_device_sleeping(device_id) {
+        if let Err(error) = crate::events::outbound::devices::flush_images(device_id).await {
+            log::warn!("刷新设备画面失败 ({device_id}): {error}");
         }
     }
 

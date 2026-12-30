@@ -48,7 +48,7 @@ fn main() {
         .expect("runtime");
 
     runtime.spawn(async {
-        leandeck_core::plugin::initialise_plugins();
+        leandeck_core::plugin::initialise_plugins().await;
         loop {
             leandeck_core::device::initialise_devices().await;
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;

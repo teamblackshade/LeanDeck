@@ -471,7 +471,7 @@ pub async fn deactivate_plugins() {
 /// 插件进程也只能有一份——重复调用会 spawn 出第二个插件实例去抢同一个
 /// 端口，注册消息互相覆盖，用户看到的就是「切页后部分键不刷新」。
 /// 迁移流程里需要「插件已就绪」时应该等现有的，而不是再初始化一遍。
-pub fn initialise_plugins() {
+pub async fn initialise_plugins() {
 	static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 	if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
 		log::debug!("initialise_plugins 已被调用过，跳过重复初始化");
@@ -549,6 +549,7 @@ pub fn initialise_plugins() {
 	});
 
 	// Iterate through all directory entries in the plugins folder and initialise them as plugins if appropriate
+	let mut manifest_tasks = Vec::new();
 	for entry in entries {
 		if let Ok(entry) = entry {
 			let path = match entry.metadata().unwrap().is_symlink() {
@@ -558,15 +559,20 @@ pub fn initialise_plugins() {
 			let metadata = fs::metadata(&path).unwrap();
 			if metadata.is_dir() {
 				let spawner_tx = tx.clone();
-				tokio::spawn(async move {
+				manifest_tasks.push(tokio::spawn(async move {
 					if let Err(error) = initialise_plugin(path.clone(), spawner_tx, false).await {
 						warn!("Failed to initialise plugin at {}: {:#}", path.display(), error);
 					}
-				});
+				}));
 			}
 		} else if let Err(error) = entry {
 			warn!("Failed to read entry of plugins directory: {}", error)
 		}
+	}
+	// 等清单全部登记完再返回：设备连接后 ensure_plugin_started 才能立刻在 PENDING
+	// 找到插件并拉起，不用每 50ms 轮询等待。只等清单解析（纯本地小文件），不等插件进程。
+	for task in manifest_tasks {
+		let _ = task.await;
 	}
 
 	// On macOS, hidden WKWebView windows suspend JavaScript after ~7s.

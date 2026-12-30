@@ -32,6 +32,7 @@ LeanDeck controls Stream Deck hardware directly. It also runs plugins built for 
 - **Autostart**: You can start LeanDeck automatically when you sign in to Windows. LeanDeck uses a shortcut in the Windows Startup folder.
 - **Tray behavior**: When you close the window, LeanDeck stays in the tray. While the window is hidden, LeanDeck trims the working sets of its process and its plugin processes.
 - **Runtime stability**: The plugin HTTP server and foreground-app detection no longer block the async runtime. Page switches stay responsive.
+- **Input responsiveness**: LeanDeck writes all key images for a page into the device cache and flushes them together. Startup and page switches use one device flush, not one flush for each key. Open Application work runs outside the hardware input loop. Other keys stay responsive while an app starts or takes the focus.
 
 ![Plugins tab](docs/screenshots/plugins.png)
 
@@ -47,7 +48,7 @@ To build from source, you also need Rust stable with the MSVC toolchain (edition
 
 ## Install
 
-1. Download `LeanDeck-1.0.13-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
+1. Download `LeanDeck-1.0.14-x64-setup.exe` from [GitHub Releases](https://github.com/teamblackshade/LeanDeck/releases/latest).
 2. Exit LeanDeck from the tray if it is open.
 3. Run the installer. It installs for the current user and does not need administrator rights.
 4. Start LeanDeck from the Start menu or the desktop shortcut.
@@ -70,10 +71,10 @@ The release build produces `target\release\leandeck.exe`.
 To build the Windows installer, install NSIS and run these commands in the `installer` folder:
 
 ```powershell
-makensis /DVERSION=1.0.13 LeanDeck.nsi
+makensis /DVERSION=1.0.14 LeanDeck.nsi
 ```
 
-The installer goes to `dist\LeanDeck-1.0.13-x64-setup.exe`.
+The installer goes to `dist\LeanDeck-1.0.14-x64-setup.exe`.
 
 The workspace has two crates:
 

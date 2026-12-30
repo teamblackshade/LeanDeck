@@ -26,7 +26,12 @@ fn extract_average_colour(img: &image::DynamicImage) -> (u8, u8, u8) {
 	((r_sum / count) as u8, (g_sum / count) as u8, (b_sum / count) as u8)
 }
 
-pub async fn update_image(context: &crate::shared::Context, image: Option<&str>) -> Result<(), anyhow::Error> {
+/// 把一张键面图画进设备缓存；`flush` 为真时立即推给硬件。
+///
+/// `flush = false` 用于整页渲染：先缓存整页所有图片，再由 [`flush_images`]
+/// 统一 flush 一次。Stream Deck 的 `set_button_image` 本身只写内存缓存，
+/// 每键 flush 会多出二十多次 HID 往返（启动和切页都会因此慢半拍）。
+async fn update_image_inner(context: &crate::shared::Context, image: Option<&str>, flush: bool) -> Result<(), anyhow::Error> {
 	if let Some(device) = ELGATO_DEVICES.read().await.get(&context.device) {
 		let kind = device.kind();
 		if !kind.is_visual() {
@@ -87,6 +92,25 @@ pub async fn update_image(context: &crate::shared::Context, image: Option<&str>)
 		} else {
 			device.clear_button_image(context.position).await?;
 		}
+		if flush {
+			device.flush().await?;
+		}
+	}
+	Ok(())
+}
+
+pub async fn update_image(context: &crate::shared::Context, image: Option<&str>) -> Result<(), anyhow::Error> {
+	update_image_inner(context, image, true).await
+}
+
+/// 只写入设备缓存，不 flush；调用方在整页写完后调用 [`flush_images`]。
+pub async fn update_image_buffered(context: &crate::shared::Context, image: Option<&str>) -> Result<(), anyhow::Error> {
+	update_image_inner(context, image, false).await
+}
+
+/// 把设备缓存里积攒的键面图一次性推给硬件。
+pub async fn flush_images(id: &str) -> Result<(), anyhow::Error> {
+	if let Some(device) = ELGATO_DEVICES.read().await.get(id) {
 		device.flush().await?;
 	}
 	Ok(())
